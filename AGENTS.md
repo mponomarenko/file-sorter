@@ -30,3 +30,13 @@ High level design is in File-Sorter.md - most importantly - no hardcoded path or
 Avoid having optional arguments or arguments of multiple types foo(a: b|c|None) - if we are migrating from b to c - just change ALL code to use c and if foo actually needs c or would throw - just have foo(a:c) at the end.
 
 avoid if type checks: instanceoff, hasattr, is a, etc for arguments: use typed argument of as specific type as possible.
+
+## Git workflow
+
+Commit to the default branch and push; every commit should leave this
+checkout. A branch is fine only for a day or for one open pull request:
+merge or delete it when done, and delete it when its PR merges. No
+long-lived `ai/*`, `codex/*` or topic branches, and live jobs (cron,
+services, benchmarks) run from the default branch. Without write access,
+push to your own fork and open a PR. Full policy: homelab
+`agents/GIT_WORKFLOW.md`.
