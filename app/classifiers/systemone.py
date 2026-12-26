@@ -102,7 +102,7 @@ class SystemOneClassifier(Classifier):
         if metadata:
             metadata_lines = []
             for key, value in metadata.items():
-                if value and key not in ("filename", "file_stem", "extension"):
+                if value and key not in ("name", "rel_path", "mime"):
                     metadata_lines.append(f"{key}: {value}")
             if metadata_lines:
                 lines.append("Metadata:")
