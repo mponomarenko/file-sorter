@@ -36,6 +36,7 @@ class AppConfig:
     # System One (decision models)
     SYSTEMONE_URL: List[str] = field(default_factory=list)
     SYSTEMONE_CALLER: str = "file-sorter"
+    SYSTEMONE_WORKERS: int = 4
 
     # Paths
     DB_PATH: str = "/work/catalog.sqlite"
@@ -118,6 +119,7 @@ class AppConfig:
             OLLAMA_THROTTLE_SECONDS=float(os.getenv("OLLAMA_THROTTLE_SECONDS", "0")),
             SYSTEMONE_URL=raw_systemone_urls,
             SYSTEMONE_CALLER=os.getenv("SYSTEMONE_CALLER", "file-sorter"),
+            SYSTEMONE_WORKERS=int(os.getenv("SYSTEMONE_WORKERS", "4")),
             DB_PATH=os.getenv("DB_PATH", "/work/catalog.sqlite"),
             MAIN_TARGET=os.getenv("MAIN_TARGET", "/target"),
             REPORT_DIR=os.getenv("REPORT_DIR", "/target/_reports"),
@@ -183,7 +185,7 @@ class AppConfig:
             List of (url, workers, model_name) tuples
         """
         endpoints: List[Tuple[str, int, str]] = []
-        default_workers = max(1, int(self.OLLAMA_WORKERS))
+        default_workers = max(1, int(self.SYSTEMONE_WORKERS))
 
         for entry in self.SYSTEMONE_URL or []:
             entry = entry.strip()

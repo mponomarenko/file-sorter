@@ -124,14 +124,8 @@ def bench_systemone(client, model) -> list[float]:
 
 def bench_chat(client, model) -> list[float]:
     times = []
-    crit_str = "\n".join("- " + c for c in CASES[0][2])
     for name, state, criteria in CASES:
         state = f"[run {time.time_ns()}] {state}"
-        client.post(
-            f"{ROUTER_URL}/v1/chat/completions",
-            json={"model": model, "stream": False},
-            headers=hdrs(),
-        )  # warm handled outside
         payload = {
             "model": model,
             "stream": False,

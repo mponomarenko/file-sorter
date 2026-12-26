@@ -111,11 +111,7 @@ class Planner:
         if not samples:
             return {}, {}
         loop = asyncio.get_running_loop()
-        advisor = (
-            classifier
-            if classifier and getattr(classifier, "is_ai", lambda: False)()
-            else None
-        )
+        advisor = classifier if classifier and classifier.is_ai() else None
         return await loop.run_in_executor(
             None,  # default thread pool
             lambda: build_folder_action_map(

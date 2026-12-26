@@ -32,6 +32,8 @@ class SystemOneClassifier(Classifier):
             raise ValueError("SystemOneClassifier requires a non-empty url")
         if not model:
             raise ValueError("SystemOneClassifier requires a model name")
+        if not caller_token:
+            raise ValueError("SystemOneClassifier requires a non-empty caller_token")
 
         self.url = url.rstrip("/")
         self.model = model
@@ -97,7 +99,7 @@ class SystemOneClassifier(Classifier):
             lines.append(f"Rule Hint: {rule_hint_value}")
 
         metadata = context.get("metadata")
-        if metadata and isinstance(metadata, dict):
+        if metadata:
             metadata_lines = []
             for key, value in metadata.items():
                 if value and key not in ("filename", "file_stem", "extension"):
@@ -193,8 +195,12 @@ class SystemOneClassifier(Classifier):
                     category_str = legend[best_idx]
                 else:
                     # Fallback: assume criteria list order
-                    if int(best_idx) < len(criteria):
-                        category_str = criteria[int(best_idx)]
+                    try:
+                        idx_int = int(best_idx)
+                    except (ValueError, TypeError):
+                        idx_int = -1
+                    if 0 <= idx_int < len(criteria):
+                        category_str = criteria[idx_int]
                     else:
                         category_str = UNKNOWN_CATEGORY
 
@@ -330,8 +336,12 @@ class SystemOneClassifier(Classifier):
                 if legend and best_idx in legend:
                     action_str = legend[best_idx]
                 else:
-                    if int(best_idx) < len(criteria):
-                        action_str = criteria[int(best_idx)]
+                    try:
+                        idx_int = int(best_idx)
+                    except (ValueError, TypeError):
+                        idx_int = -1
+                    if 0 <= idx_int < len(criteria):
+                        action_str = criteria[idx_int]
                     else:
                         action_str = "disaggregate"
 

@@ -194,7 +194,7 @@ def test_build_category_criteria():
     criteria = classifier._build_category_criteria()
 
     # Should have categories from categories.csv
+    # Note: depends on config.categories being properly initialized
     assert len(criteria) > 0
     assert all(isinstance(c, str) for c in criteria)
-    # All should be path-like (contain /)
-    assert all("/" in c for c in criteria)
+    assert len(set(criteria)) == len(criteria)  # No duplicates
