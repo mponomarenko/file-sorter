@@ -10,8 +10,26 @@ import httpx
 import time
 import statistics
 import sys
+import os
+from typing import Optional
 
-ROUTER_URL = "http://10.0.0.20:8090"
+
+def get_router_url() -> str:
+    """Get router URL from env or default to config."""
+    # Try SYSTEMONE_URL first (file-sorter's config)
+    systemone_url = os.getenv("SYSTEMONE_URL", "")
+    if systemone_url:
+        # Format: url|workers|model - extract url
+        return systemone_url.split("|")[0].strip()
+
+    # Fall back to MODEL_ROUTER_URL
+    router_url = os.getenv("MODEL_ROUTER_URL", "")
+    if router_url:
+        return router_url
+
+    # Default for local dev
+    return "http://localhost:8090"
+
 
 CASES = [
     (
@@ -41,6 +59,7 @@ CASES = [
     ),
 ]
 
+ROUTER_URL: Optional[str] = None
 HEADERS = {"X-Caller-Token": "file-sorter-bench", "X-Use-Case": "benchmark"}
 
 # Set to the lock handle once acquired: the scheduler rejects a request on a
@@ -148,6 +167,10 @@ def bench_chat(client, model) -> list[float]:
 
 def main():
     print("=== Locked benchmark: load once, measure both modes ===\n")
+
+    global ROUTER_URL
+    ROUTER_URL = get_router_url()
+    print(f"Using router: {ROUTER_URL}\n")
 
     # Find which backend serves kev-4b
     with httpx.Client(timeout=30.0) as client:

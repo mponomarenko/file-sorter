@@ -3,8 +3,23 @@
 
 import httpx
 import sys
+import os
 
-ROUTER_URL = "http://10.0.0.20:8090"
+
+def get_router_url() -> str:
+    """Get router URL from environment."""
+    systemone_url = os.getenv("SYSTEMONE_URL", "")
+    if systemone_url:
+        return systemone_url.split("|")[0].strip()
+
+    router_url = os.getenv("MODEL_ROUTER_URL", "")
+    if router_url:
+        return router_url
+
+    return "http://localhost:8090"
+
+
+ROUTER_URL = get_router_url()
 
 # Backends that support /v1/systemone: docker-cuda, docker-vulkan, docker-sycl, docker-cpu
 DECISION_BACKENDS = ["docker-cuda", "docker-vulkan", "docker-sycl", "docker-cpu"]
