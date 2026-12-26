@@ -179,7 +179,7 @@ class AppConfig:
         Format: url|workers|model
         Examples:
             http://model-router:8090|4|kev-4b
-            http://10.0.0.20:8090|2|kev-4b
+            http://192.168.1.100:8090|2|kev-4b
 
         Returns:
             List of (url, workers, model_name) tuples
