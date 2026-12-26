@@ -1,8 +1,6 @@
 import os
 import asyncio
 import pathlib
-import subprocess
-from datetime import datetime, timezone
 from typing import Optional
 import re
 
@@ -15,6 +13,7 @@ from .classifiers import (
     ClassifierResponse,
     RulesClassifier,
     OllamaClassifier,
+    SystemOneClassifier,
 )
 from .config import AppConfig
 from .folder_action import RequiresAI, FolderAction
@@ -35,18 +34,35 @@ class Planner:
         self.rules_engine = RulesClassifier()
         self.record_builder = ClassificationRecordBuilder(cfg)
         wrapper_pattern = cfg.SOURCE_WRAPPER_REGEX or ""
-        self._source_wrapper_pattern = re.compile(wrapper_pattern, re.IGNORECASE) if wrapper_pattern else None
+        self._source_wrapper_pattern = (
+            re.compile(wrapper_pattern, re.IGNORECASE) if wrapper_pattern else None
+        )
 
     def _ensure_classifier(self, current: Optional[Classifier]) -> Classifier:
         if current is not None:
             return current
-        if getattr(self.cfg, "CLASSIFIER_KIND", "").lower() == "manual":
+        classifier_kind = self.cfg.CLASSIFIER_KIND.lower()
+        if classifier_kind == "manual":
             return self.rules_engine
-        endpoints = self.cfg.ollama_endpoints()
-        if endpoints:
-            url, workers, model = endpoints[0]
-            return self.classifier_factory(url=url, model=model, max_concurrency=workers)
-        return self.rules_engine
+        elif classifier_kind == "systemone":
+            endpoints = self.cfg.systemone_endpoints()
+            if endpoints:
+                url, workers, model = endpoints[0]
+                return SystemOneClassifier(
+                    url=url,
+                    model=model,
+                    caller_token=self.cfg.SYSTEMONE_CALLER,
+                    max_concurrency=workers,
+                )
+            return self.rules_engine
+        else:
+            endpoints = self.cfg.ollama_endpoints()
+            if endpoints:
+                url, workers, model = endpoints[0]
+                return self.classifier_factory(
+                    url=url, model=model, max_concurrency=workers
+                )
+            return self.rules_engine
 
     def _rel_for_classifier(self, path_obj: pathlib.Path) -> str:
         path_str = str(path_obj)
@@ -71,7 +87,11 @@ class Planner:
             if rel == ".":
                 rel = path_obj.name
             parts = [p for p in rel.replace("\\", "/").split("/") if p]
-            if parts and self._source_wrapper_pattern and self._source_wrapper_pattern.fullmatch(parts[0]):
+            if (
+                parts
+                and self._source_wrapper_pattern
+                and self._source_wrapper_pattern.fullmatch(parts[0])
+            ):
                 parts = parts[1:]
             return "/".join(parts) if parts else path_obj.name
         parent_name = path_obj.parent.name
@@ -85,13 +105,17 @@ class Planner:
         classifier: Classifier | None,
     ) -> tuple[dict[str, FolderAction], dict[str, str]]:
         """Resolve folder actions using the centralized function.
-        
+
         Returns: (actions_map, decisions_map)
         """
         if not samples:
             return {}, {}
         loop = asyncio.get_running_loop()
-        advisor = classifier if classifier and getattr(classifier, "is_ai", lambda: False)() else None
+        advisor = (
+            classifier
+            if classifier and getattr(classifier, "is_ai", lambda: False)()
+            else None
+        )
         return await loop.run_in_executor(
             None,  # default thread pool
             lambda: build_folder_action_map(
@@ -107,10 +131,18 @@ class Planner:
         """Get folder decision sources from database."""
         with self.db.connect() as con:
             cur = con.cursor()
-            rows = cur.execute("SELECT folder_path, decision_source FROM folder_actions").fetchall()
-            return {folder_path: decision_source for folder_path, decision_source in rows if decision_source}
+            rows = cur.execute(
+                "SELECT folder_path, decision_source FROM folder_actions"
+            ).fetchall()
+            return {
+                folder_path: decision_source
+                for folder_path, decision_source in rows
+                if decision_source
+            }
 
-    async def classify_and_plan(self, batch_size: int = 1000, classifier: Classifier | None = None):
+    async def classify_and_plan(
+        self, batch_size: int = 1000, classifier: Classifier | None = None
+    ):
         pool: Classifier | None = classifier
 
         try:
@@ -128,13 +160,17 @@ class Planner:
                 pool = self._ensure_classifier(pool)
                 folder_samples = collect_folder_samples(rows)
 
-                async def one(index: int, total_files: int, path: str, mime: str, size: int = 0):
+                async def one(
+                    index: int, total_files: int, path: str, mime: str, size: int = 0
+                ):
                     p = pathlib.Path(path)
                     rel = self._rel_for_classifier(p)
                     rule_match = self.rules_engine.match(p.name, rel, mime)
                     rule = rule_match.rule if rule_match else None
                     rule_hint = str(rule.category_path) if rule else "Unknown"
-                    log.debug(f"classify_debug file={path} mime={mime} rule_hint={rule_hint}")
+                    log.debug(
+                        f"classify_debug file={path} mime={mime} rule_hint={rule_hint}"
+                    )
 
                     response: ClassifierResponse
                     origin = None
@@ -144,14 +180,20 @@ class Planner:
                     if rule_match:
                         for key, value in rule_match.named_groups().items():
                             metadata.add(key, value)
-                    if rule and (rule.requires_ai == RequiresAI.FINAL or not pool.is_ai()):
+                    if rule and (
+                        rule.requires_ai == RequiresAI.FINAL or not pool.is_ai()
+                    ):
                         metrics = {
                             "source": "rules",
                             "rule_match": True,
                             "requires_ai": str(rule.requires_ai),
-                            "folder_action": str(rule.folder_action) if rule.folder_action else None,
+                            "folder_action": str(rule.folder_action)
+                            if rule.folder_action
+                            else None,
                         }
-                        response = ClassifierResponse(path=rule.category_path, metrics=metrics)
+                        response = ClassifierResponse(
+                            path=rule.category_path, metrics=metrics
+                        )
                         origin = "rules"
                     else:
                         hint: dict[str, object] = {
@@ -163,17 +205,23 @@ class Planner:
                             hint["rule"] = {
                                 "path_pattern": rule.path_pattern or "*",
                                 "mime_pattern": rule.mime_pattern or "*",
-                                "folder_action": str(rule.folder_action) if rule.folder_action else "",
+                                "folder_action": str(rule.folder_action)
+                                if rule.folder_action
+                                else "",
                                 "requires_ai": str(rule.requires_ai),
                             }
                             hint["rule_hint"] = rule.category_path
-                        sample = self.peek_text_fn(path, mime, self.cfg.MAX_CONTENT_PEEK)
+                        sample = self.peek_text_fn(
+                            path, mime, self.cfg.MAX_CONTENT_PEEK
+                        )
                         log.debug(
                             f"classifier_debug request name={p.name} rel={rel} mime={mime} sample_len={len(sample)}"
                         )
                         response = await pool.classify(p.name, rel, mime, sample, hint)
                         origin = pool.display_name()
-                        log.debug(f"classifier_debug result file={path} -> {response.path}")
+                        log.debug(
+                            f"classifier_debug result file={path} -> {response.path}"
+                        )
                         if response.failed:
                             log.warning(
                                 "classifier_failure",
@@ -200,23 +248,29 @@ class Planner:
                         rule_match,
                     )
 
-                results = await asyncio.gather(*(one(i + 1, total, p, m, s) for i, (p, m, s) in enumerate(rows)))
-                
+                results = await asyncio.gather(
+                    *(one(i + 1, total, p, m, s) for i, (p, m, s) in enumerate(rows))
+                )
+
                 # Load existing folder actions from database
                 persisted_actions = self.db.get_folder_actions()
-                
+
                 # Resolve folder actions for new folders in this batch
-                new_folder_action_map, new_folder_decisions = await self._resolve_folder_actions(folder_samples, pool)
-                
+                (
+                    new_folder_action_map,
+                    new_folder_decisions,
+                ) = await self._resolve_folder_actions(folder_samples, pool)
+
                 # Save new folder actions to database
                 if new_folder_action_map:
                     self.db.save_folder_actions(
                         {k: v.value for k, v in new_folder_action_map.items()},
-                        new_folder_decisions
+                        new_folder_decisions,
                     )
-                
+
                 # Merge with persisted actions (persisted takes precedence)
                 from .folder_action import FolderAction
+
                 merged_action_map = {}
                 for folder, action_str in persisted_actions.items():
                     try:
@@ -224,11 +278,14 @@ class Planner:
                     except ValueError:
                         pass
                 merged_action_map.update(new_folder_action_map)
-                
+
                 node_builder = FileNodeBuilder(
                     sources=self.cfg.SOURCES,
                     folder_action_map=merged_action_map,
-                    folder_decisions={**new_folder_decisions, **self._get_persisted_decisions()},
+                    folder_decisions={
+                        **new_folder_decisions,
+                        **self._get_persisted_decisions(),
+                    },
                     source_wrapper_pattern=self.cfg.SOURCE_WRAPPER_REGEX,
                 )
 
@@ -251,7 +308,11 @@ class Planner:
                     if not isinstance(category_path, CategoryPath):
                         category_path = CategoryPath(category_path)
                     metadata.update(response.metadata())
-                    rule_category = rule_match.rule.category_path if rule_match and rule_match.rule else None
+                    rule_category = (
+                        rule_match.rule.category_path
+                        if rule_match and rule_match.rule
+                        else None
+                    )
                     ai_category = None
                     if origin and origin != "rules":
                         ai_category = category_path
@@ -267,7 +328,9 @@ class Planner:
                         preview=sample,
                     )
                     classified_path = self.media.build_destination(file_node)
-                    updates.append(self.record_builder.build(file_node, classified_path))
+                    updates.append(
+                        self.record_builder.build(file_node, classified_path)
+                    )
                     log.debug(
                         f"plan_debug {path} -> {classified_path.destination} [{category_path}] layers={classified_path.explanation()}"
                     )
@@ -306,7 +369,11 @@ class Planner:
 
                 for folder, stats in folder_stats.items():
                     if stats["keep"]:
-                        reason = "all_keep" if stats["keep"] == stats["total"] else "partial_keep"
+                        reason = (
+                            "all_keep"
+                            if stats["keep"] == stats["total"]
+                            else "partial_keep"
+                        )
                         log.info(
                             "folder_action",
                             folder=folder,

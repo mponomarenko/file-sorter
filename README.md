@@ -71,6 +71,30 @@ docker-compose up
 - **Rules**: Defined in [app/data/rules.csv](app/data/rules.csv) with pattern matching and folder actions
 - **Categories**: Defined in [app/data/categories.csv](app/data/categories.csv)
 - **Prompts**: AI classification prompts in [prompts/](prompts/) directory
+- **Classifier**: Choose between `ollama`, `systemone`, or `manual`
+
+### Classifier Modes
+
+**System One (Decision Models)** - Fastest, cheapest, zero output tokens:
+```bash
+CLASSIFIER=systemone
+SYSTEMONE_URL=http://model-router:8090|4|kev-4b
+SYSTEMONE_CALLER=file-sorter
+```
+Uses decision models (kev-4b) that return probability distributions over fixed criteria. Input-only billing. See `.env.systemone.example`.
+
+**Ollama/OpenAI (Chat Models)** - Full text generation:
+```bash
+CLASSIFIER=ollama
+OLLAMA_URL=http://ollama:11434|4|gpt-oss:20b
+```
+Standard chat-based classification with prompt templates in `prompts/`.
+
+**Manual (Rules Only)** - No AI:
+```bash
+CLASSIFIER=manual
+```
+Rules only, no AI refinement. Fastest startup, no external dependencies.
 
 ## Design Details
 

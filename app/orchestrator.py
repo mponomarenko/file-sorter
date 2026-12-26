@@ -2,9 +2,7 @@ import os
 import sys
 import time
 import pathlib
-import logging
 from concurrent.futures import as_completed
-from typing import Optional
 import asyncio
 
 from .utils import log, scan_pool
@@ -16,7 +14,7 @@ from .folders import FolderAnalyzer
 from .copy_plan import build_copy_script
 from .classifiers import (
     Classifier,
-    OllamaClassifier,
+    SystemOneClassifier,
     MultiplexedClassifier,
     RulesClassifier,
     create_ai_classifier,
@@ -44,11 +42,39 @@ class Orchestrator:
     def _choose_classifier(self) -> Classifier | None:
         if self.cfg.CLASSIFIER_KIND == "manual":
             return RulesClassifier()
+
+        if self.cfg.CLASSIFIER_KIND == "systemone":
+            endpoints = self.cfg.systemone_endpoints()
+            classifiers = []
+            for url, workers, model in endpoints:
+                try:
+                    classifier = SystemOneClassifier(
+                        url=url,
+                        model=model,
+                        caller_token=self.cfg.SYSTEMONE_CALLER,
+                        max_concurrency=workers,
+                    )
+                    if classifier and classifier.ensure_available():
+                        classifiers.append(classifier)
+                    else:
+                        log.warning(f"System One classifier not available for {url}")
+                except Exception as e:
+                    log.warning(
+                        f"Failed to create System One classifier for {url}: {e}"
+                    )
+            if not classifiers:
+                return None
+            if len(classifiers) == 1:
+                return classifiers[0]
+            return MultiplexedClassifier(classifiers)
+
         endpoints = self.cfg.ollama_endpoints()
         classifiers = []
         for url, workers, model in endpoints:
             try:
-                classifier = create_ai_classifier(url=url, model=model, max_concurrency=workers)
+                classifier = create_ai_classifier(
+                    url=url, model=model, max_concurrency=workers
+                )
                 if classifier and classifier.ensure_available():
                     classifiers.append(classifier)
                 else:
@@ -63,11 +89,11 @@ class Orchestrator:
 
     def scan_paths(self) -> None:
         log.debug("scan: start")
-        
+
         # Count existing files in DB before scanning
         files_before = self.db.count_all_files()
         log.info(f"Files already in database: {files_before:,}")
-        
+
         to_stat = []
         for root in self.cfg.SOURCES:
             if not root or not os.path.isdir(root):
@@ -114,7 +140,9 @@ class Orchestrator:
             total_inserted += inserted
 
         files_after = self.db.count_all_files()
-        log.info(f"Scan complete: {total_inserted:,} new files added, {files_after:,} total files in database")
+        log.info(
+            f"Scan complete: {total_inserted:,} new files added, {files_after:,} total files in database"
+        )
 
         self.folders.compute_folder_hashes()
 
@@ -168,12 +196,17 @@ class Orchestrator:
             f.write("folder_hash|group_size|total_bytes|paths\n")
             for g in groups:
                 paths_joined = "\x1f".join(g.get("paths", []))
-                f.write("|".join([
-                    str(g.get("hash", "")),
-                    str(len(g.get("paths", []))),
-                    str(g.get("size", 0)),
-                    paths_joined,
-                ]) + "\n")
+                f.write(
+                    "|".join(
+                        [
+                            str(g.get("hash", "")),
+                            str(len(g.get("paths", []))),
+                            str(g.get("size", 0)),
+                            paths_joined,
+                        ]
+                    )
+                    + "\n"
+                )
         log.info(f"Report (folders): {out_folders}")
 
         planned = self.db.select_planned_details()
