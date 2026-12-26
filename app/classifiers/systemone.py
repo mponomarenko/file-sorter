@@ -38,7 +38,7 @@ class SystemOneClassifier(Classifier):
         self.url = url.rstrip("/")
         self.model = model
         self.caller_token = caller_token
-        self.sem = asyncio.Semaphore(max_concurrency or config.OLLAMA_WORKERS)
+        self.sem = asyncio.Semaphore(max_concurrency or config.SYSTEMONE_WORKERS)
 
         self.headers = {
             "Content-Type": "application/json",

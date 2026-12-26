@@ -265,8 +265,6 @@ class Planner:
                     )
 
                 # Merge with persisted actions (persisted takes precedence)
-                from .folder_action import FolderAction
-
                 merged_action_map = {}
                 for folder, action_str in persisted_actions.items():
                     try:

@@ -54,7 +54,7 @@ class Orchestrator:
                         caller_token=self.cfg.SYSTEMONE_CALLER,
                         max_concurrency=workers,
                     )
-                    if classifier and classifier.ensure_available():
+                    if classifier.ensure_available():
                         classifiers.append(classifier)
                     else:
                         log.warning(f"System One classifier not available for {url}")
@@ -75,7 +75,7 @@ class Orchestrator:
                 classifier = create_ai_classifier(
                     url=url, model=model, max_concurrency=workers
                 )
-                if classifier and classifier.ensure_available():
+                if classifier.ensure_available():
                     classifiers.append(classifier)
                 else:
                     log.warning(f"Classifier not available for {url}")
