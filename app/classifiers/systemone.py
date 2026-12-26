@@ -1,0 +1,406 @@
+"""System One classifier for typed decisions via model-router's /v1/systemone.
+
+Uses decision models (kev-4b) that return probability distributions over
+criteria instead of generating text. Zero output tokens = faster + cheaper.
+"""
+
+import asyncio
+import logging
+
+import httpx
+
+from ..categories import UNKNOWN_CATEGORY
+from ..config import config
+from ..utils import log
+from ..metrics import Metric
+from ..folder_action import FolderAction, FolderActionRequest
+from .base import Classifier, ClassifierResponse, FolderActionResponse
+
+
+class SystemOneClassifier(Classifier):
+    """System One API classifier for decision models."""
+
+    def __init__(
+        self,
+        url: str,
+        model: str,
+        caller_token: str,
+        max_concurrency: int | None = None,
+        timeout: float = 120.0,
+    ):
+        if not url:
+            raise ValueError("SystemOneClassifier requires a non-empty url")
+        if not model:
+            raise ValueError("SystemOneClassifier requires a model name")
+
+        self.url = url.rstrip("/")
+        self.model = model
+        self.caller_token = caller_token
+        self.sem = asyncio.Semaphore(max_concurrency or config.OLLAMA_WORKERS)
+
+        self.headers = {
+            "Content-Type": "application/json",
+            "X-Caller-Token": caller_token,
+        }
+
+        self.client = httpx.AsyncClient(timeout=timeout, headers=self.headers)
+        self._logger = logging.getLogger("cleaner")
+
+    async def close(self):
+        await self.client.aclose()
+
+    def display_name(self) -> str:
+        return f"systemone({self.url}, {self.model})"
+
+    def is_ai(self) -> bool:
+        return True
+
+    def _build_category_criteria(self) -> list[str]:
+        """Build criteria list from configured categories."""
+        categories = config.categories
+        # Use flattened lists to get all leaf categories
+        flat = categories.flattened_lists()
+        criteria = []
+        for parent, children in flat.items():
+            for child in children:
+                criteria.append(f"{parent}/{child}")
+        # Add top-level categories that have no children
+        for parent in flat:
+            if not flat[parent]:
+                criteria.append(parent)
+        return criteria
+
+    async def classify(
+        self,
+        name: str,
+        rel_path: str,
+        mime: str,
+        sample: str,
+        hint: dict | None = None,
+    ) -> ClassifierResponse:
+        if sample is None:
+            sample = ""
+
+        context = hint or {}
+        payload_sample = sample[: config.MAX_CONTENT_PEEK]
+        source_path = context.get("source_path", rel_path)
+
+        # Build state description
+        lines = [
+            f"File: {name}",
+            f"Path: {source_path}",
+            f"MIME: {mime}",
+        ]
+
+        rule_hint_value = context.get("rule_category_path", context.get("rule_hint"))
+        if rule_hint_value:
+            lines.append(f"Rule Hint: {rule_hint_value}")
+
+        metadata = context.get("metadata")
+        if metadata and isinstance(metadata, dict):
+            metadata_lines = []
+            for key, value in metadata.items():
+                if value and key not in ("filename", "file_stem", "extension"):
+                    metadata_lines.append(f"{key}: {value}")
+            if metadata_lines:
+                lines.append("Metadata:")
+                lines.extend(f"  {line}" for line in metadata_lines[:10])
+
+        lines.append("Content:")
+        lines.append(payload_sample or "")
+        state_text = "\n".join(lines)
+
+        criteria = self._build_category_criteria()
+        payload = {
+            "model": self.model,
+            "state": state_text,
+            "questions": {
+                "category": {
+                    "type": "score",
+                    "criteria": criteria,
+                    "instructions": "Which category best fits this file?",
+                }
+            },
+        }
+
+        async def _call() -> ClassifierResponse:
+            try:
+                log.debug(
+                    f"systemone: POST classify name={name} rel={rel_path} mime={mime} model={self.model}"
+                )
+
+                resp = await self.client.post(
+                    f"{self.url}/v1/systemone",
+                    json=payload,
+                    headers={"X-Use-Case": "classify"},
+                )
+                resp.raise_for_status()
+
+                response_data = resp.json()
+
+                if "error" in response_data:
+                    error_msg = response_data["error"]
+                    log.error(f"System One error: {error_msg}")
+                    return ClassifierResponse(
+                        UNKNOWN_CATEGORY,
+                        metrics={
+                            "error": error_msg,
+                            "model": self.model,
+                            "endpoint": self.url,
+                        },
+                        error=Exception(error_msg),
+                        error_context={"name": name, "rel_path": rel_path},
+                    )
+
+                # Extract answer
+                answer = response_data.get("answers", {}).get("category", {})
+                if not answer or "probabilities" not in answer:
+                    metrics = {
+                        "raw_response": response_data,
+                        "model": self.model,
+                        "endpoint": self.url,
+                        "usage": response_data.get("usage", {}),
+                    }
+                    log.error(
+                        f"System One: no category answer in response: {response_data}"
+                    )
+                    return ClassifierResponse(
+                        UNKNOWN_CATEGORY,
+                        metrics=metrics,
+                        error=Exception("No category answer"),
+                        error_context={"name": name, "rel_path": rel_path},
+                    )
+
+                # Find the category with highest probability
+                probabilities = answer["probabilities"]
+                legend = answer.get("legend", {})
+
+                if not probabilities:
+                    metrics = {
+                        "raw_response": response_data,
+                        "model": self.model,
+                        "endpoint": self.url,
+                        "usage": response_data.get("usage", {}),
+                    }
+                    return ClassifierResponse(UNKNOWN_CATEGORY, metrics=metrics)
+
+                # Get the index with highest probability
+                best_idx = max(probabilities.keys(), key=lambda k: probabilities[k])
+                best_prob = probabilities[best_idx]
+
+                # Map index to category name
+                if legend and best_idx in legend:
+                    category_str = legend[best_idx]
+                else:
+                    # Fallback: assume criteria list order
+                    if int(best_idx) < len(criteria):
+                        category_str = criteria[int(best_idx)]
+                    else:
+                        category_str = UNKNOWN_CATEGORY
+
+                metrics = {
+                    "raw_response": response_data,
+                    "category": category_str,
+                    "probability": best_prob,
+                    "confidence": answer.get("confidence"),
+                    "model": self.model,
+                    "endpoint": self.url,
+                    "usage": response_data.get("usage", {}),
+                }
+
+                log.debug(
+                    f"systemone: response classify name={name} -> {category_str} "
+                    f"(prob={best_prob:.3f}, conf={answer.get('confidence', 'N/A')})"
+                )
+
+                # Normalize the category path
+                categories = config.categories
+                normalized_path = categories.normalize_result(
+                    category_str, None, fallback_text=category_str
+                )
+                if normalized_path is None:
+                    metrics["error"] = f"Unable to normalize: {category_str!r}"
+                    normalized_path = UNKNOWN_CATEGORY
+
+                return ClassifierResponse(normalized_path, metrics)
+
+            except Exception as exc:
+                log.error(f"SystemOne classify error: {exc}")
+                return ClassifierResponse(
+                    UNKNOWN_CATEGORY,
+                    metrics={
+                        "error": str(exc),
+                        "model": self.model,
+                        "endpoint": self.url,
+                    },
+                    error=exc,
+                    error_context={"name": name, "rel_path": rel_path},
+                )
+
+        async with self.sem:
+            metric = Metric()
+            return await metric.timed_async(_call)
+
+    def advise_folder_action(
+        self, request: FolderActionRequest
+    ) -> FolderActionResponse:
+        """System One folder action decision.
+
+        Returns probability distribution over folder actions and picks the highest.
+        """
+        if request.total_files == 0:
+            return FolderActionResponse.decision(
+                request.rule_hint or FolderAction.KEEP, reason="systemone:empty_folder"
+            )
+
+        # Build state from folder info
+        lines = [
+            f"Folder: {request.folder_name}",
+            f"Path: {request.folder_path}",
+            f"Total files: {request.total_files}",
+        ]
+
+        if request.children:
+            lines.append("Children:")
+            for child in request.children[:20]:  # Limit to first 20
+                child_type = child.get("type", "file")
+                child_name = child.get("name", "")
+                lines.append(f"  {child_name} ({child_type})")
+
+        state_text = "\n".join(lines)
+
+        criteria = ["keep", "keep_except", "disaggregate"]
+        payload = {
+            "model": self.model,
+            "state": state_text,
+            "questions": {
+                "action": {
+                    "type": "score",
+                    "criteria": criteria,
+                    "instructions": "What should happen to this folder?",
+                }
+            },
+        }
+
+        try:
+            # Synchronous for now
+            with httpx.Client(
+                timeout=self.client.timeout, headers=dict(self.client.headers)
+            ) as client:
+                resp = client.post(
+                    f"{self.url}/v1/systemone",
+                    json=payload,
+                    headers={"X-Use-Case": "folder-action"},
+                )
+                resp.raise_for_status()
+
+                response_data = resp.json()
+
+                if "error" in response_data:
+                    error_msg = response_data["error"]
+                    log.warning(
+                        f"System One folder action error: {error_msg}, using hint"
+                    )
+                    return FolderActionResponse.decision(
+                        request.rule_hint or FolderAction.DISAGGREGATE,
+                        reason="systemone:error",
+                    )
+
+                answer = response_data.get("answers", {}).get("action", {})
+                if not answer or "probabilities" not in answer:
+                    log.warning("System One: no action answer, using hint")
+                    return FolderActionResponse.decision(
+                        request.rule_hint or FolderAction.DISAGGREGATE,
+                        reason="systemone:no_answer",
+                    )
+
+                # Find best action
+                probabilities = answer["probabilities"]
+                legend = answer.get("legend", {})
+
+                if not probabilities:
+                    return FolderActionResponse.decision(
+                        request.rule_hint or FolderAction.DISAGGREGATE,
+                        reason="systemone:no_probabilities",
+                    )
+
+                best_idx = max(probabilities.keys(), key=lambda k: probabilities[k])
+                best_prob = probabilities[best_idx]
+
+                if legend and best_idx in legend:
+                    action_str = legend[best_idx]
+                else:
+                    if int(best_idx) < len(criteria):
+                        action_str = criteria[int(best_idx)]
+                    else:
+                        action_str = "disaggregate"
+
+                try:
+                    action = FolderAction.from_string(action_str)
+                    log.info(
+                        "systemone_folder_response",
+                        folder=request.folder_path,
+                        action=action_str,
+                        probability=best_prob,
+                        model=self.model,
+                    )
+                    return FolderActionResponse.decision(
+                        action, reason=f"systemone:prob={best_prob:.3f}"
+                    )
+                except ValueError:
+                    log.warning(
+                        f"System One returned invalid action: {action_str}, using hint"
+                    )
+                    return FolderActionResponse.decision(
+                        request.rule_hint or FolderAction.DISAGGREGATE,
+                        reason="systemone:invalid_action",
+                    )
+
+        except Exception as exc:
+            log.warning(f"SystemOne folder advise failed: {exc}")
+            return FolderActionResponse.decision(
+                request.rule_hint or FolderAction.DISAGGREGATE, reason="systemone:error"
+            )
+
+    def ensure_available(self) -> bool:
+        """Check if System One endpoint is available."""
+        try:
+            with httpx.Client(
+                timeout=10.0, headers=dict(self.client.headers)
+            ) as client:
+                # Try to list models
+                log.debug(
+                    f"systemone: checking {self.url}/v1/models for model {self.model}"
+                )
+                resp = client.get(f"{self.url}/v1/models")
+                resp.raise_for_status()
+
+                data = resp.json()
+                model_ids = [
+                    m.get("id") for m in data.get("data", []) if isinstance(m, dict)
+                ]
+                log.debug(f"systemone: found {len(model_ids)} models at {self.url}")
+
+                if not model_ids:
+                    log.debug(f"systemone: no models available at {self.url}")
+                    return False
+
+                # Check if our model is available
+                if self.model not in model_ids:
+                    # Try with backend prefix (e.g., "compute:kev-4b")
+                    prefixed_models = [
+                        m for m in model_ids if m.endswith(f":{self.model}")
+                    ]
+                    if not prefixed_models:
+                        log.warning(
+                            f"systemone: model '{self.model}' not found at {self.url}. "
+                            f"Available decision models: {[m for m in model_ids if 'kev' in m.lower()]}"
+                        )
+                        return False
+
+                log.info(f"System One endpoint OK at {self.url}, model: {self.model}")
+                return True
+
+        except Exception as e:
+            log.debug(f"systemone: endpoint check failed for {self.url}: {e}")
+            return False
