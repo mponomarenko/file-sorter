@@ -71,7 +71,7 @@ docker-compose up
 - **Rules**: Defined in [app/data/rules.csv](app/data/rules.csv) with pattern matching and folder actions
 - **Categories**: Defined in [app/data/categories.csv](app/data/categories.csv)
 - **Prompts**: AI classification prompts in [prompts/](prompts/) directory
-- **Classifier**: Choose between `ollama`, `systemone`, or `manual`
+- **Classifier**: Choose between `ollama`, `systemone`, `logprob`, or `manual`
 
 ### Classifier Modes
 
@@ -89,6 +89,17 @@ CLASSIFIER=ollama
 OLLAMA_URL=http://ollama:11434|4|gpt-oss:20b
 ```
 Standard chat-based classification with prompt templates in `prompts/`.
+
+**Logprob (chat models scored as label ranks)** - One token, no generation:
+```bash
+CLASSIFIER=logprob
+LOGPROB_URL=http://model-router:8090|4|qwen3-coder-30b-a3b
+LOGPROB_CALLER=file-sorter
+```
+Uses first-token top log-probabilities with two passes (top-level category,
+then child category). See `.env.logprob.example`.
+
+Set `CLASSIFIER_MODEL` to override the model in a mode's endpoint URL list.
 
 **Manual (Rules Only)** - No AI:
 ```bash

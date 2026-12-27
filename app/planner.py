@@ -1,24 +1,24 @@
-import os
 import asyncio
+import os
 import pathlib
-from typing import Optional
 import re
 
 from .categories import CategoryPath, UNKNOWN_CATEGORY
 from .utils import log
 from .db import Database
 from .media import MediaHelper, peek_text
+from .classifier_factory import build_classifier
 from .classifiers import (
     Classifier,
     ClassifierResponse,
-    RulesClassifier,
     OllamaClassifier,
-    SystemOneClassifier,
+    RulesClassifier,
 )
 from .config import AppConfig
 from .folder_action import RequiresAI, FolderAction
 from .metadata import collect_file_metadata
 from .file_metadata import FileMetadata
+from typing import Optional
 from .folder_policy import FolderSample, collect_folder_samples, build_folder_action_map
 from .file_nodes import FileNodeBuilder
 from .classification_records import ClassificationRecordBuilder
@@ -38,31 +38,16 @@ class Planner:
             re.compile(wrapper_pattern, re.IGNORECASE) if wrapper_pattern else None
         )
 
-    def _ensure_classifier(self, current: Optional[Classifier]) -> Classifier:
+    def _ensure_classifier(self, current: Classifier | None) -> Classifier:
         if current is not None:
             return current
-        classifier_kind = self.cfg.CLASSIFIER_KIND.lower()
-        if classifier_kind == "manual":
-            return self.rules_engine
-        elif classifier_kind == "systemone":
-            endpoints = self.cfg.systemone_endpoints()
-            if endpoints:
-                url, workers, model = endpoints[0]
-                return SystemOneClassifier(
-                    url=url,
-                    model=model,
-                    caller_token=self.cfg.SYSTEMONE_CALLER,
-                    max_concurrency=workers,
-                )
-            return self.rules_engine
-        else:
-            endpoints = self.cfg.ollama_endpoints()
-            if endpoints:
-                url, workers, model = endpoints[0]
-                return self.classifier_factory(
-                    url=url, model=model, max_concurrency=workers
-                )
-            return self.rules_engine
+        classifier = build_classifier(
+            self.cfg,
+            model=self.cfg.CLASSIFIER_MODEL,
+            classifier_factory=self.classifier_factory,
+            rules_engine=self.rules_engine,
+        )
+        return classifier
 
     def _rel_for_classifier(self, path_obj: pathlib.Path) -> str:
         path_str = str(path_obj)

@@ -45,25 +45,29 @@ class FakeDB:
                 raise TypeError("FakeDB expects ClassificationRecord payloads")
             self.updates.append(entry)
         self._rows.clear()
-    
+
     def count_all_files(self):
         """Return the number of files in the database."""
         return len(self._rows)
-    
+
     def get_folder_actions(self):
         """Return empty dict for folder actions (test stub)."""
         return {}
-    
+
     def save_folder_actions(self, actions, decisions):
         """No-op for tests."""
         pass
-    
+
     def connect(self):
         """Mock connect for planner._get_persisted_decisions."""
         import sqlite3
+
         conn = sqlite3.connect(":memory:")
-        conn.execute("CREATE TABLE folder_actions (folder_path TEXT, decision_source TEXT)")
+        conn.execute(
+            "CREATE TABLE folder_actions (folder_path TEXT, decision_source TEXT)"
+        )
         return conn
+
 
 class FakeOllamaClassifier:
     def __init__(
@@ -75,8 +79,14 @@ class FakeOllamaClassifier:
     ):
         self.calls = []
         self.url = url
-        self.decisions = {self._normalize_key(key): self._normalize_decision(value) for key, value in (decisions or {}).items()}
-        self.folder_advices = {self._normalize_key(key): value for key, value in (folder_advices or {}).items()}
+        self.decisions = {
+            self._normalize_key(key): self._normalize_decision(value)
+            for key, value in (decisions or {}).items()
+        }
+        self.folder_advices = {
+            self._normalize_key(key): value
+            for key, value in (folder_advices or {}).items()
+        }
 
     @staticmethod
     def _normalize_key(value: str | None) -> str:
@@ -106,16 +116,28 @@ class FakeOllamaClassifier:
                 "metadata": dict(metadata) if isinstance(metadata, dict) else {},
             }
         if isinstance(value, dict):
-            category = value.get("category") or value.get("path") or value.get("label") or "Unknown"
+            category = (
+                value.get("category")
+                or value.get("path")
+                or value.get("label")
+                or "Unknown"
+            )
             metadata = value.get("metadata") or {}
-            return {"category": category, "metadata": dict(metadata) if isinstance(metadata, dict) else {}}
+            return {
+                "category": category,
+                "metadata": dict(metadata) if isinstance(metadata, dict) else {},
+            }
         return {"category": str(value), "metadata": {}}
 
-    def _lookup_decision(self, name: str, rel: str, hint: dict | None) -> dict[str, object] | None:
+    def _lookup_decision(
+        self, name: str, rel: str, hint: dict | None
+    ) -> dict[str, object] | None:
         candidates = [self._normalize_key(rel), self._normalize_key(name)]
         if hint:
             src = hint.get("source_path")
-            candidates.append(self._normalize_key(src if isinstance(src, str) else None))
+            candidates.append(
+                self._normalize_key(src if isinstance(src, str) else None)
+            )
         for key in candidates:
             if key and key in self.decisions:
                 return self.decisions[key]
@@ -125,10 +147,16 @@ class FakeOllamaClassifier:
         self.calls.append((name, rel, mime, sample))
         decision = self._lookup_decision(name, rel, hint)
         if not decision:
-            return ClassifierResponse(CategoryPath("Unknown"), {"source": "fake", "matched": False})
+            return ClassifierResponse(
+                CategoryPath("Unknown"), {"source": "fake", "matched": False}
+            )
 
         category = decision.get("category") or "Unknown"
-        metadata = decision.get("metadata") if isinstance(decision.get("metadata"), dict) else {}
+        metadata = (
+            decision.get("metadata")
+            if isinstance(decision.get("metadata"), dict)
+            else {}
+        )
         metrics = {"source": "fake", "matched": True}
         if metadata:
             metrics["metadata"] = metadata
@@ -143,7 +171,7 @@ class FakeOllamaClassifier:
     def advise_folder_action(self, request):
         from app.classifiers.base import FolderActionResponse
         from app.folder_action import FolderAction
-        
+
         # Check if folder is in our advice map
         key = self._normalize_key(request.folder_path)
         if key and key in self.folder_advices:
@@ -153,9 +181,11 @@ class FakeOllamaClassifier:
                 return FolderActionResponse.decision(action, reason="test:configured")
             except ValueError:
                 pass
-        
+
         # Default
-        return FolderActionResponse.decision(FolderAction.DISAGGREGATE, reason="test:default")
+        return FolderActionResponse.decision(
+            FolderAction.DISAGGREGATE, reason="test:default"
+        )
 
     def display_name(self) -> str:
         return "fake-ollama"
@@ -166,15 +196,25 @@ class FakeOllamaClassifier:
 
 def test_classify_and_plan_no_llm():
     with tempfile.TemporaryDirectory() as td:
-        a = Path(td, "a.jpg"); a.write_bytes(b"x")
-        b = Path(td, "b.mp4"); b.write_bytes(b"x")
-        c = Path(td, "c.mp3"); c.write_bytes(b"x")
-        fdb = FakeDB([
-            (str(a), "image/jpeg"),
-            (str(b), "video/mp4"),
-            (str(c), "audio/mpeg"),
-        ])
-        cfg = replace(AppConfig.from_env(), MAIN_TARGET="/target", SOURCES=[str(td)], CLASSIFIER_KIND="manual")
+        a = Path(td, "a.jpg")
+        a.write_bytes(b"x")
+        b = Path(td, "b.mp4")
+        b.write_bytes(b"x")
+        c = Path(td, "c.mp3")
+        c.write_bytes(b"x")
+        fdb = FakeDB(
+            [
+                (str(a), "image/jpeg"),
+                (str(b), "video/mp4"),
+                (str(c), "audio/mpeg"),
+            ]
+        )
+        cfg = replace(
+            AppConfig.from_env(),
+            MAIN_TARGET="/target",
+            SOURCES=[str(td)],
+            CLASSIFIER_KIND="manual",
+        )
         media = MediaHelper(cfg)
         planner = Planner(cfg, fdb, media)
 
@@ -188,13 +228,16 @@ def test_classify_and_plan_no_llm():
 
 def test_classify_and_plan_with_llm_and_peek():
     with tempfile.TemporaryDirectory() as td:
-        x = Path(td, "x.bin"); x.write_bytes(b"x")
+        x = Path(td, "x.bin")
+        x.write_bytes(b"x")
         fdb = FakeDB([(str(x), "application/octet-stream")])
         cfg = replace(AppConfig.from_env(), MAIN_TARGET="/target", SOURCES=[str(td)])
         media = MediaHelper(cfg)
         planner = Planner(cfg, fdb, media)
 
-        planner.classifier_factory = lambda url, model=None, max_concurrency=None: FakeOllamaClassifier(url, max_concurrency)
+        planner.classifier_factory = lambda url, model=None, max_concurrency=None: (
+            FakeOllamaClassifier(url, max_concurrency)
+        )
         planner.peek_text_fn = lambda path, mime, n: "sample text"
 
         asyncio.run(planner.classify_and_plan())
@@ -210,7 +253,12 @@ def test_classify_rule_only_skips_llm(tmp_path):
     code.write_text("print('hi')")
 
     fdb = FakeDB([(str(code), "text/x-python")])
-    cfg = replace(AppConfig.from_env(), MAIN_TARGET="/target", SOURCES=[str(tmp_path)], CLASSIFIER_KIND="manual")
+    cfg = replace(
+        AppConfig.from_env(),
+        MAIN_TARGET="/target",
+        SOURCES=[str(tmp_path)],
+        CLASSIFIER_KIND="manual",
+    )
     media = MediaHelper(cfg)
     planner = Planner(cfg, fdb, media)
 
@@ -230,8 +278,21 @@ def test_ai_classifier_applies_custom_category_and_metadata(tmp_path):
     doc.parent.mkdir(parents=True)
     doc.write_bytes(b"payload")
 
-    fdb = FakeDB([(str(doc), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")])
-    cfg = replace(AppConfig.from_env(), MAIN_TARGET="/target", SOURCES=[str(tmp_path)])
+    fdb = FakeDB(
+        [
+            (
+                str(doc),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        ]
+    )
+    cfg = replace(
+        AppConfig.from_env(),
+        MAIN_TARGET="/target",
+        SOURCES=[str(tmp_path)],
+        CLASSIFIER_KIND="ollama",
+        OLLAMA_URL=["http://fake|1|fake-model"],
+    )
     media = MediaHelper(cfg)
     planner = Planner(cfg, fdb, media)
 
@@ -264,7 +325,13 @@ def test_ai_classifier_guides_unknown_projects_folder(tmp_path):
     proj.write_text("draft")
 
     fdb = FakeDB([(str(proj), "application/octet-stream")])
-    cfg = replace(AppConfig.from_env(), MAIN_TARGET="/target", SOURCES=[str(tmp_path)])
+    cfg = replace(
+        AppConfig.from_env(),
+        MAIN_TARGET="/target",
+        SOURCES=[str(tmp_path)],
+        CLASSIFIER_KIND="ollama",
+        OLLAMA_URL=["http://fake|1|fake-model"],
+    )
     media = MediaHelper(cfg)
     planner = Planner(cfg, fdb, media)
 

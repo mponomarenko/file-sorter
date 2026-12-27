@@ -1,5 +1,7 @@
 """Unit tests for System One classifier."""
 
+import json
+
 import pytest
 import httpx
 import respx
@@ -20,31 +22,71 @@ def classifier():
 
 
 @pytest.mark.asyncio
-async def test_classify_invoice_pdf(classifier):
-    """Test classification of an invoice PDF."""
+async def test_classify_invoice_pdf_uses_two_tree_passes(classifier):
+    """Root and child probabilities are compared only inside their own request."""
     async with respx.mock:
-        # Mock the /v1/systemone endpoint
-        respx.post("http://test-router:8090/v1/systemone").mock(
-            return_value=httpx.Response(
-                200,
-                json={
-                    "model": "kev-4b",
-                    "answers": {
-                        "category": {
-                            "type": "score",
-                            "score": 0.05,
-                            "legend": {
-                                "0": "Documents/Finance",
-                                "1": "Documents/Personal",
-                                "2": "Media/Videos",
-                            },
-                            "probabilities": {"0": 0.95, "1": 0.03, "2": 0.02},
-                            "confidence": 0.92,
-                        }
+        route = respx.post("http://test-router:8090/v1/systemone")
+        route.mock(
+            side_effect=[
+                httpx.Response(
+                    200,
+                    json={
+                        "model": "kev-4b",
+                        "answers": {
+                            "category": {
+                                "type": "score",
+                                "legend": {
+                                    "0": "Backups",
+                                    "1": "Documents",
+                                    "2": "Media",
+                                    "3": "Software",
+                                    "4": "System",
+                                    "5": "Unknown",
+                                },
+                                "probabilities": {
+                                    "0": 0.01,
+                                    "1": 0.90,
+                                    "2": 0.02,
+                                    "3": 0.03,
+                                    "4": 0.02,
+                                    "5": 0.02,
+                                },
+                                "confidence": 0.70,
+                            }
+                        },
+                        "usage": {"input_tokens": 50, "output_tokens": 0},
                     },
-                    "usage": {"input_tokens": 100, "output_tokens": 0},
-                },
-            )
+                ),
+                httpx.Response(
+                    200,
+                    json={
+                        "model": "kev-4b",
+                        "answers": {
+                            "category": {
+                                "type": "score",
+                                "legend": {
+                                    "0": "Documents/Finance",
+                                    "1": "Documents/Health",
+                                    "2": "Documents/Legal",
+                                    "3": "Documents/Other",
+                                    "4": "Documents/Receipts",
+                                    "5": "Documents/Taxes",
+                                },
+                                "probabilities": {
+                                    "0": 0.91,
+                                    "1": 0.01,
+                                    "2": 0.02,
+                                    "3": 0.03,
+                                    "4": 0.02,
+                                    "5": 0.01,
+                                },
+                                "confidence": 0.80,
+                            }
+                        },
+                        "usage": {"input_tokens": 60, "output_tokens": 0},
+                    },
+                ),
+            ]
         )
 
         response = await classifier.classify(
@@ -56,9 +98,25 @@ async def test_classify_invoice_pdf(classifier):
         )
 
         assert not response.failed
-        assert "Finance" in str(response.path)
-        assert response.metrics["probability"] == 0.95
-        assert response.metrics["confidence"] == 0.92
+        assert str(response.path) == "Documents/Finance"
+        assert response.metrics["passes"] == 2
+        assert response.metrics["probability"] == 0.91
+        assert response.metrics["confidence"] == 0.80
+        requests = [json.loads(call.request.content) for call in route.calls]
+        criteria = [
+            request["questions"]["category"]["criteria"] for request in requests
+        ]
+        assert criteria == [
+            ["Backups", "Documents", "Media", "Software", "System", "Unknown"],
+            [
+                "Documents/Finance",
+                "Documents/Health",
+                "Documents/Legal",
+                "Documents/Other",
+                "Documents/Receipts",
+                "Documents/Taxes",
+            ],
+        ]
 
 
 @pytest.mark.asyncio

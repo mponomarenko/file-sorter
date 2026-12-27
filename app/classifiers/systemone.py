@@ -9,12 +9,20 @@ import logging
 
 import httpx
 
-from ..categories import UNKNOWN_CATEGORY
+from ..categories import CategoryPath, UNKNOWN_CATEGORY
 from ..config import config
 from ..utils import log
 from ..metrics import Metric
 from ..folder_action import FolderAction, FolderActionRequest
 from .base import Classifier, ClassifierResponse, FolderActionResponse
+
+# Decision backends accept 2-10 criteria per question. Classify by walking the
+# configured category tree top-down so each comparison stays within one
+# request; independently normalized chunks are not comparable across requests.
+# A one-child branch is expanded without a question because the backend
+# requires at least two criteria.
+MAX_CRITERIA = 10
+MAX_STATE_CHARS = 2048
 
 
 class SystemOneClassifier(Classifier):
@@ -58,19 +66,101 @@ class SystemOneClassifier(Classifier):
         return True
 
     def _build_category_criteria(self) -> list[str]:
-        """Build criteria list from configured categories."""
+        """Build a flattened criteria list covering all category paths.
+
+        This is retained for configuration validation and diagnostics. Actual
+        classification uses tree-aware root/child criteria so probabilities are
+        always compared within the same System One question.
+        """
         categories = config.categories
-        # Use flattened lists to get all leaf categories
         flat = categories.flattened_lists()
         criteria = []
         for parent, children in flat.items():
             for child in children:
                 criteria.append(f"{parent}/{child}")
-        # Add top-level categories that have no children
         for parent in flat:
             if not flat[parent]:
                 criteria.append(parent)
         return criteria
+
+    def _root_criteria(self) -> list[str]:
+        return sorted(config.categories.categories())
+
+    def _child_criteria(self, category_path: CategoryPath) -> list[str]:
+        children = config.categories.children_of(category_path)
+        return [f"{category_path}/{child}" for child in children]
+
+    def _state_text(
+        self,
+        name: str,
+        source_path: str,
+        mime: str,
+        payload_sample: str,
+        context: dict,
+        rule_hint_value: str | None,
+    ) -> str:
+        lines = [
+            f"File: {name}",
+            f"Path: {source_path}",
+            f"MIME: {mime}",
+        ]
+
+        if rule_hint_value:
+            lines.append(f"Rule Hint: {rule_hint_value}")
+
+        metadata = context.get("metadata")
+        if metadata:
+            metadata_lines = []
+            for key, value in metadata.items():
+                if value and key not in ("name", "rel_path", "mime"):
+                    metadata_lines.append(f"{key}: {value}")
+            if metadata_lines:
+                lines.append("Metadata:")
+                lines.extend(f"  {line}" for line in metadata_lines[:10])
+
+        lines.append("Content:")
+        lines.append(payload_sample or "")
+        return "\n".join(lines)[:MAX_STATE_CHARS]
+
+    @staticmethod
+    def _criteria_from_answer(question: dict, answer: dict) -> list[str]:
+        if not answer:
+            raise RuntimeError("No category answer in System One response")
+        answer_type = answer.get("type")
+        if answer_type != "score":
+            raise RuntimeError(f"Expected score answer, got {answer_type}")
+        if "probabilities" not in answer:
+            raise RuntimeError("No category probabilities in System One response")
+        probabilities = answer["probabilities"]
+        if not probabilities:
+            raise RuntimeError("System One returned empty probabilities")
+        legend = answer.get("legend", {})
+        criteria = question["criteria"]
+        labels: list[str] = []
+        for index, fallback in enumerate(criteria):
+            value = legend.get(str(index), fallback)
+            labels.append(str(value))
+        return labels
+
+    @staticmethod
+    def _best_choice(
+        criteria: list[str], answer: dict
+    ) -> tuple[str, float, float | None, int]:
+        probabilities = answer["probabilities"]
+        best_raw_index, best_prob = max(probabilities.items(), key=lambda item: item[1])
+        try:
+            best_index = int(best_raw_index)
+        except (ValueError, TypeError) as exc:
+            raise RuntimeError(
+                f"Invalid System One probability index: {best_raw_index!r}"
+            ) from exc
+        if not 0 <= best_index < len(criteria):
+            raise RuntimeError(
+                f"System One probability index out of range: {best_raw_index!r} for {len(criteria)} criteria"
+            )
+        legend = answer.get("legend", {})
+        category = str(legend.get(best_raw_index, criteria[best_index]))
+        return category, float(best_prob), answer.get("confidence"), best_index
 
     async def classify(
         self,
@@ -87,43 +177,18 @@ class SystemOneClassifier(Classifier):
         payload_sample = sample[: config.MAX_CONTENT_PEEK]
         source_path = context.get("source_path", rel_path)
 
-        # Build state description
-        lines = [
-            f"File: {name}",
-            f"Path: {source_path}",
-            f"MIME: {mime}",
-        ]
-
         rule_hint_value = context.get("rule_category_path", context.get("rule_hint"))
-        if rule_hint_value:
-            lines.append(f"Rule Hint: {rule_hint_value}")
-
-        metadata = context.get("metadata")
-        if metadata:
-            metadata_lines = []
-            for key, value in metadata.items():
-                if value and key not in ("name", "rel_path", "mime"):
-                    metadata_lines.append(f"{key}: {value}")
-            if metadata_lines:
-                lines.append("Metadata:")
-                lines.extend(f"  {line}" for line in metadata_lines[:10])
-
-        lines.append("Content:")
-        lines.append(payload_sample or "")
-        state_text = "\n".join(lines)
-
-        criteria = self._build_category_criteria()
-        payload = {
-            "model": self.model,
-            "state": state_text,
-            "questions": {
-                "category": {
-                    "type": "score",
-                    "criteria": criteria,
-                    "instructions": "Which category best fits this file?",
-                }
-            },
-        }
+        state_text = self._state_text(
+            name, source_path, mime, payload_sample, context, rule_hint_value
+        )
+        root_criteria = self._root_criteria()
+        rule_target = (
+            config.categories.normalize_result(
+                rule_hint_value, fallback_text=rule_hint_value
+            )
+            if rule_hint_value
+            else None
+        )
 
         async def _call() -> ClassifierResponse:
             try:
@@ -131,104 +196,163 @@ class SystemOneClassifier(Classifier):
                     f"systemone: POST classify name={name} rel={rel_path} mime={mime} model={self.model}"
                 )
 
-                resp = await self.client.post(
-                    f"{self.url}/v1/systemone",
-                    json=payload,
-                    headers={"X-Use-Case": "classify"},
+                category_path: CategoryPath | None = None
+                best_prob = 0.0
+                usage: dict = {}
+                confidence: float | None = None
+                last_answer: dict = {}
+                depth = 0
+
+                while True:
+                    while category_path is not None:
+                        next_criteria = self._child_criteria(category_path)
+                        if len(next_criteria) != 1:
+                            break
+                        child_path = config.categories.normalize_result(
+                            next_criteria[0], fallback_text=next_criteria[0]
+                        )
+                        if child_path is None:
+                            raise RuntimeError(
+                                f"Single child was not canonical: {next_criteria[0]!r}"
+                            )
+                        category_path = child_path
+
+                    if category_path is None:
+                        question_criteria = root_criteria
+                    else:
+                        question_criteria = self._child_criteria(category_path)
+
+                    if not question_criteria:
+                        break
+                    if len(question_criteria) > MAX_CRITERIA:
+                        raise RuntimeError(
+                            f"Category node has more than {MAX_CRITERIA} children: "
+                            f"{category_path or 'root'}"
+                        )
+
+                    question = {
+                        "type": "score",
+                        "criteria": question_criteria,
+                        "instructions": "Which category best fits this file?",
+                    }
+                    payload = {
+                        "model": self.model,
+                        "state": state_text,
+                        "questions": {"category": question},
+                    }
+                    resp = await self.client.post(
+                        f"{self.url}/v1/systemone",
+                        json=payload,
+                        headers={"X-Use-Case": "classify"},
+                    )
+                    resp.raise_for_status()
+                    response_data = resp.json()
+                    depth += 1
+
+                    if "error" in response_data:
+                        error_msg = response_data["error"]
+                        log.error(f"System One error: {error_msg}")
+                        return ClassifierResponse(
+                            UNKNOWN_CATEGORY,
+                            metrics={
+                                "error": error_msg,
+                                "model": self.model,
+                                "endpoint": self.url,
+                                "usage": response_data.get("usage", {}),
+                            },
+                            error=Exception(error_msg),
+                            error_context={"name": name, "rel_path": rel_path},
+                        )
+
+                    usage.update(response_data.get("usage", {}))
+                    answer = response_data.get("answers", {}).get("category", {})
+                    criterion_labels = self._criteria_from_answer(question, answer)
+                    category_str, prob, answer_confidence, _best_index = (
+                        self._best_choice(criterion_labels, answer)
+                    )
+                    last_answer = answer
+                    confidence = answer_confidence
+
+                    if category_path is None:
+                        normalized_root = config.categories.normalize_result(
+                            category_str, None, fallback_text=category_str
+                        )
+                        if normalized_root is None or len(normalized_root) != 1:
+                            raise RuntimeError(
+                                f"Root category was not canonical: {category_str!r}"
+                            )
+                        category_path = normalized_root
+                        best_prob = prob
+                        if not self._child_criteria(category_path):
+                            break
+                        if rule_target and category_path == rule_target:
+                            break
+                    elif prob >= best_prob:
+                        normalized_child = config.categories.normalize_result(
+                            category_str, None, fallback_text=category_str
+                        )
+                        if normalized_child is None:
+                            raise RuntimeError(
+                                f"Child category was not canonical: {category_str!r}"
+                            )
+                        category_path = normalized_child
+                        best_prob = prob
+                        if not self._child_criteria(category_path):
+                            break
+                        if rule_target and category_path == rule_target:
+                            break
+                    else:
+                        break
+
+                    if category_path == UNKNOWN_CATEGORY:
+                        break
+                    if rule_target and category_path == rule_target:
+                        break
+
+                    # Fall through to the beginning of the walk so one-child
+                    # branches are expanded before the next score question.
+
+                if category_path is None:
+                    raise RuntimeError("System One did not choose a root category")
+                normalized_category = config.categories.normalize_result(
+                    category_path, fallback_text=str(category_path)
                 )
-                resp.raise_for_status()
-
-                response_data = resp.json()
-
-                if "error" in response_data:
-                    error_msg = response_data["error"]
-                    log.error(f"System One error: {error_msg}")
+                if normalized_category is None:
+                    error = RuntimeError(f"Unable to normalize: {category_path!r}")
                     return ClassifierResponse(
                         UNKNOWN_CATEGORY,
                         metrics={
-                            "error": error_msg,
+                            "category": str(UNKNOWN_CATEGORY),
+                            "probability": best_prob,
+                            "confidence": confidence,
+                            "passes": depth,
                             "model": self.model,
                             "endpoint": self.url,
+                            "usage": usage,
+                            "last_answer": last_answer,
+                            "error": str(error),
                         },
-                        error=Exception(error_msg),
+                        error=error,
                         error_context={"name": name, "rel_path": rel_path},
                     )
-
-                # Extract answer
-                answer = response_data.get("answers", {}).get("category", {})
-                if not answer or "probabilities" not in answer:
-                    metrics = {
-                        "raw_response": response_data,
-                        "model": self.model,
-                        "endpoint": self.url,
-                        "usage": response_data.get("usage", {}),
-                    }
-                    log.error(
-                        f"System One: no category answer in response: {response_data}"
-                    )
-                    return ClassifierResponse(
-                        UNKNOWN_CATEGORY,
-                        metrics=metrics,
-                        error=Exception("No category answer"),
-                        error_context={"name": name, "rel_path": rel_path},
-                    )
-
-                # Find the category with highest probability
-                probabilities = answer["probabilities"]
-                legend = answer.get("legend", {})
-
-                if not probabilities:
-                    metrics = {
-                        "raw_response": response_data,
-                        "model": self.model,
-                        "endpoint": self.url,
-                        "usage": response_data.get("usage", {}),
-                    }
-                    return ClassifierResponse(UNKNOWN_CATEGORY, metrics=metrics)
-
-                # Get the index with highest probability
-                best_idx = max(probabilities.keys(), key=lambda k: probabilities[k])
-                best_prob = probabilities[best_idx]
-
-                # Map index to category name
-                if legend and best_idx in legend:
-                    category_str = legend[best_idx]
-                else:
-                    # Fallback: assume criteria list order
-                    try:
-                        idx_int = int(best_idx)
-                    except (ValueError, TypeError):
-                        idx_int = -1
-                    if 0 <= idx_int < len(criteria):
-                        category_str = criteria[idx_int]
-                    else:
-                        category_str = UNKNOWN_CATEGORY
 
                 metrics = {
-                    "raw_response": response_data,
-                    "category": category_str,
+                    "category": str(normalized_category),
                     "probability": best_prob,
-                    "confidence": answer.get("confidence"),
+                    "confidence": confidence,
+                    "passes": depth,
                     "model": self.model,
                     "endpoint": self.url,
-                    "usage": response_data.get("usage", {}),
+                    "usage": usage,
+                    "last_answer": last_answer,
                 }
 
                 log.debug(
-                    f"systemone: response classify name={name} -> {category_str} "
-                    f"(prob={best_prob:.3f}, conf={answer.get('confidence', 'N/A')})"
+                    f"systemone: response classify name={name} -> {normalized_category} "
+                    f"(prob={best_prob:.3f}, conf={confidence if confidence is not None else 'N/A'}, "
+                    f"passes={depth})"
                 )
-
-                # Normalize the category path
-                categories = config.categories
-                normalized_path = categories.normalize_result(
-                    category_str, None, fallback_text=category_str
-                )
-                if normalized_path is None:
-                    metrics["error"] = f"Unable to normalize: {category_str!r}"
-                    normalized_path = UNKNOWN_CATEGORY
-
-                return ClassifierResponse(normalized_path, metrics)
+                return ClassifierResponse(normalized_category, metrics)
 
             except Exception as exc:
                 log.error(f"SystemOne classify error: {exc}")

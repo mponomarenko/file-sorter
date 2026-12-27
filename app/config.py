@@ -38,6 +38,11 @@ class AppConfig:
     SYSTEMONE_CALLER: str = "file-sorter"
     SYSTEMONE_WORKERS: int = 4
 
+    # Logprob (chat models read as single-token label probabilities)
+    LOGPROB_URL: List[str] = field(default_factory=list)
+    LOGPROB_CALLER: str = "file-sorter"
+    LOGPROB_WORKERS: int = 4
+
     # Paths
     DB_PATH: str = "/work/catalog.sqlite"
     MAIN_TARGET: str = "/target"
@@ -47,6 +52,7 @@ class AppConfig:
 
     # Classification
     CLASSIFIER_KIND: str = "ollama"
+    CLASSIFIER_MODEL: str = ""
     CATEGORIES_PATH: str = field(default_factory=lambda: str(DEFAULT_CATEGORIES_PATH))
     categories: Categories = field(init=False, repr=False)
     # Logging / misc
@@ -69,6 +75,10 @@ class AppConfig:
             raise ValueError(
                 "SYSTEMONE_URL must be configured for systemone classifier. Set SYSTEMONE_URL or CLASSIFIER=ollama|manual."
             )
+        if self.CLASSIFIER_KIND == "logprob" and not self.LOGPROB_URL:
+            raise ValueError(
+                "LOGPROB_URL must be configured for logprob classifier. Set LOGPROB_URL or CLASSIFIER=ollama|systemone|manual."
+            )
         path = Path(self.CATEGORIES_PATH)
         if not path.is_file():
             raise FileNotFoundError(f"Categories file not found: {path}")
@@ -85,14 +95,23 @@ class AppConfig:
             u.strip() for u in raw_systemone_value.split(",") if u.strip()
         ]
 
+        raw_logprob_value = os.getenv("LOGPROB_URL", "")
+        raw_logprob_urls = [
+            u.strip() for u in raw_logprob_value.split(",") if u.strip()
+        ]
+
         classifier_kind = os.getenv("CLASSIFIER", "ollama").lower()
         if classifier_kind == "ollama" and not raw_urls:
             raise ValueError(
-                "OLLAMA_URL is required unless CLASSIFIER=systemone|manual"
+                "OLLAMA_URL is required unless CLASSIFIER=systemone|logprob|manual"
             )
         if classifier_kind == "systemone" and not raw_systemone_urls:
             raise ValueError(
-                "SYSTEMONE_URL is required unless CLASSIFIER=ollama|manual"
+                "SYSTEMONE_URL is required unless CLASSIFIER=ollama|logprob|manual"
+            )
+        if classifier_kind == "logprob" and not raw_logprob_urls:
+            raise ValueError(
+                "LOGPROB_URL is required unless CLASSIFIER=ollama|systemone|manual"
             )
 
         return cls(
@@ -120,101 +139,61 @@ class AppConfig:
             SYSTEMONE_URL=raw_systemone_urls,
             SYSTEMONE_CALLER=os.getenv("SYSTEMONE_CALLER", "file-sorter"),
             SYSTEMONE_WORKERS=int(os.getenv("SYSTEMONE_WORKERS", "4")),
+            LOGPROB_URL=raw_logprob_urls,
+            LOGPROB_CALLER=os.getenv("LOGPROB_CALLER", "file-sorter"),
+            LOGPROB_WORKERS=int(os.getenv("LOGPROB_WORKERS", "4")),
             DB_PATH=os.getenv("DB_PATH", "/work/catalog.sqlite"),
             MAIN_TARGET=os.getenv("MAIN_TARGET", "/target"),
             REPORT_DIR=os.getenv("REPORT_DIR", "/target/_reports"),
             SOURCES=[s for s in os.getenv("SOURCES", "/sources/src1").split(",") if s],
             SOURCE_WRAPPER_REGEX=os.getenv("SOURCE_WRAPPER_REGEX", "src\\d+"),
             CLASSIFIER_KIND=classifier_kind,
+            CLASSIFIER_MODEL=os.getenv("CLASSIFIER_MODEL", "").strip(),
             CATEGORIES_PATH=os.getenv("CATEGORIES_PATH", str(DEFAULT_CATEGORIES_PATH)),
         )
 
-    def ollama_endpoints(self) -> List[Tuple[str, int, str]]:
-        """Parse OLLAMA_URL entries into (url, workers, model) tuples.
-
-        Format: url|workers|model
-        Examples:
-            http://localhost:11434|4|gpt-oss:20b
-            http://lmstudio:1234|2|gpt-oss-20b
-            http://ollama:11434  (uses default workers, requires model)
-
-        Returns:
-            List of (url, workers, model_name) tuples
-        """
+    @staticmethod
+    def _parse_classifier_endpoints(
+        raw: List[str],
+        env_name: str,
+    ) -> List[Tuple[str, int, str]]:
+        """Parse url|workers|model endpoint entries."""
         endpoints: List[Tuple[str, int, str]] = []
-        default_workers = max(1, int(self.OLLAMA_WORKERS))
-
-        for entry in self.OLLAMA_URL or []:
+        for entry in raw or []:
             entry = entry.strip()
             if not entry:
                 continue
-
             parts = entry.split("|")
-            url = parts[0].strip()
-            workers = default_workers
-            model = None
-
-            if len(parts) >= 2:
-                try:
-                    workers = max(1, int(parts[1].strip()))
-                except ValueError:
-                    workers = default_workers
-
-            if len(parts) >= 3:
-                model = parts[2].strip()
-
-            if not model:
+            if len(parts) > 3:
                 raise ValueError(
-                    f"Model name required in OLLAMA_URL entry: {entry}\n"
-                    f"Format: url|workers|model (e.g., http://localhost:11434|4|gpt-oss:20b)"
+                    f"Invalid classifier endpoint entry: {entry!r}; expected url|workers|model"
                 )
-
+            url = parts[0].strip()
+            if not url:
+                raise ValueError(f"Classifier endpoint URL is empty: {entry!r}")
+            if len(parts) < 3:
+                raise ValueError(
+                    f"Invalid classifier endpoint entry: {entry!r}; expected url|workers|model"
+                )
+            try:
+                workers = max(1, int(parts[1].strip()))
+            except ValueError:
+                raise ValueError(f"Invalid worker count in {env_name} entry: {entry!r}")
+            model = parts[2].strip()
             endpoints.append((url, workers, model))
-
         return endpoints
+
+    def ollama_endpoints(self) -> List[Tuple[str, int, str]]:
+        """Parse OLLAMA_URL entries into (url, workers, model) tuples."""
+        return self._parse_classifier_endpoints(self.OLLAMA_URL, "OLLAMA_URL")
 
     def systemone_endpoints(self) -> List[Tuple[str, int, str]]:
-        """Parse SYSTEMONE_URL entries into (url, workers, model) tuples.
+        """Parse SYSTEMONE_URL entries into (url, workers, model) tuples."""
+        return self._parse_classifier_endpoints(self.SYSTEMONE_URL, "SYSTEMONE_URL")
 
-        Format: url|workers|model
-        Examples:
-            http://model-router:8090|4|kev-4b
-            http://192.168.1.100:8090|2|kev-4b
-
-        Returns:
-            List of (url, workers, model_name) tuples
-        """
-        endpoints: List[Tuple[str, int, str]] = []
-        default_workers = max(1, int(self.SYSTEMONE_WORKERS))
-
-        for entry in self.SYSTEMONE_URL or []:
-            entry = entry.strip()
-            if not entry:
-                continue
-
-            parts = entry.split("|")
-            url = parts[0].strip()
-            workers = default_workers
-            model = None
-
-            if len(parts) >= 2:
-                try:
-                    workers = max(1, int(parts[1].strip()))
-                except ValueError:
-                    workers = default_workers
-
-            if len(parts) >= 3:
-                model = parts[2].strip()
-
-            if not model:
-                raise ValueError(
-                    f"Model name required in SYSTEMONE_URL entry: {entry}\n"
-                    f"Format: url|workers|model (e.g., http://model-router:8090|4|kev-4b)"
-                )
-
-            endpoints.append((url, workers, model))
-
-        return endpoints
+    def logprob_endpoints(self) -> List[Tuple[str, int, str]]:
+        """Parse LOGPROB_URL entries into (url, workers, model) tuples."""
+        return self._parse_classifier_endpoints(self.LOGPROB_URL, "LOGPROB_URL")
 
 
 # Global config instance

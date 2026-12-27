@@ -2,6 +2,7 @@ from .base import Classifier, ClassifierResponse, FolderActionResponse
 from .rules import RulesClassifier
 from .ollama import OllamaClassifier
 from .openai import OpenAIClassifier
+from .logprob import LogprobClassifier
 from .systemone import SystemOneClassifier
 from .multiplexed import MultiplexedClassifier
 from .mock import MockAIClassifier
@@ -14,6 +15,7 @@ __all__ = [
     "RulesClassifier",
     "OllamaClassifier",
     "OpenAIClassifier",
+    "LogprobClassifier",
     "SystemOneClassifier",
     "MultiplexedClassifier",
     "MockAIClassifier",

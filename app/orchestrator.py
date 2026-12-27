@@ -12,13 +12,13 @@ from .media import MediaHelper, detect_mime, blake3_hash
 from .planner import Planner
 from .folders import FolderAnalyzer
 from .copy_plan import build_copy_script
+from .classifier_factory import build_classifier
 from .classifiers import (
     Classifier,
-    SystemOneClassifier,
-    MultiplexedClassifier,
     RulesClassifier,
     create_ai_classifier,
 )
+from .exceptions import ConfigurationError
 
 
 class Orchestrator:
@@ -40,52 +40,21 @@ class Orchestrator:
         self.mover = mover
 
     def _choose_classifier(self) -> Classifier | None:
-        if self.cfg.CLASSIFIER_KIND == "manual":
-            return RulesClassifier()
-
-        if self.cfg.CLASSIFIER_KIND == "systemone":
-            endpoints = self.cfg.systemone_endpoints()
-            classifiers = []
-            for url, workers, model in endpoints:
-                try:
-                    classifier = SystemOneClassifier(
-                        url=url,
-                        model=model,
-                        caller_token=self.cfg.SYSTEMONE_CALLER,
-                        max_concurrency=workers,
-                    )
-                    if classifier.ensure_available():
-                        classifiers.append(classifier)
-                    else:
-                        log.warning(f"System One classifier not available for {url}")
-                except Exception as e:
-                    log.warning(
-                        f"Failed to create System One classifier for {url}: {e}"
-                    )
-            if not classifiers:
-                return None
-            if len(classifiers) == 1:
-                return classifiers[0]
-            return MultiplexedClassifier(classifiers)
-
-        endpoints = self.cfg.ollama_endpoints()
-        classifiers = []
-        for url, workers, model in endpoints:
-            try:
-                classifier = create_ai_classifier(
-                    url=url, model=model, max_concurrency=workers
-                )
-                if classifier.ensure_available():
-                    classifiers.append(classifier)
-                else:
-                    log.warning(f"Classifier not available for {url}")
-            except Exception as e:
-                log.warning(f"Failed to create classifier for {url}: {e}")
-        if not classifiers:
+        try:
+            classifier = build_classifier(
+                self.cfg,
+                model=self.cfg.CLASSIFIER_MODEL,
+                classifier_factory=create_ai_classifier,
+            )
+        except ConfigurationError as exc:
+            log.error("Invalid classifier configuration: %s", exc)
             return None
-        if len(classifiers) == 1:
-            return classifiers[0]
-        return MultiplexedClassifier(classifiers)
+        except Exception as exc:
+            log.warning("Failed to create classifier: %s", exc)
+            return None
+        if classifier is None:
+            log.error("No available classifier endpoint for configured kind")
+        return classifier
 
     def scan_paths(self) -> None:
         log.debug("scan: start")
@@ -230,9 +199,6 @@ class Orchestrator:
         classifier: Classifier | None = None
         if mode in ("classify", "all"):
             classifier = self._choose_classifier()
-            if classifier and not classifier.ensure_available():
-                log.error("Aborting: Classifier not available.")
-                return 1
             if classifier:
                 log.info("classifier_ready", name=classifier.display_name())
         if mode in ("scan", "all"):
