@@ -16,6 +16,9 @@ from ..metrics import Metric
 from ..folder_action import FolderAction, FolderActionRequest
 from .base import Classifier, ClassifierResponse, FolderActionResponse
 
+# Status codes worth retrying: rate limit, service unavailable, overloaded.
+RETRYABLE_STATUS = (429, 503, 529)
+
 # Decision backends accept 2-10 criteria per question. Classify by walking the
 # configured category tree top-down so each comparison stays within one
 # request; independently normalized chunks are not comparable across requests.
@@ -240,12 +243,39 @@ class SystemOneClassifier(Classifier):
                         "state": state_text,
                         "questions": {"category": question},
                     }
-                    resp = await self.client.post(
-                        f"{self.url}/v1/systemone",
-                        json=payload,
-                        headers={"X-Use-Case": "classify"},
-                    )
-                    resp.raise_for_status()
+
+                    # Retry on 429/503/529 with exponential backoff, respecting Retry-After.
+                    max_retries = 3
+                    resp = None
+                    for attempt in range(max_retries):
+                        try:
+                            resp = await self.client.post(
+                                f"{self.url}/v1/systemone",
+                                json=payload,
+                                headers={"X-Use-Case": "classify"},
+                            )
+                            resp.raise_for_status()
+                            break
+                        except httpx.HTTPStatusError as exc:
+                            if (
+                                exc.response.status_code in RETRYABLE_STATUS
+                                and attempt < max_retries - 1
+                            ):
+                                retry_after = exc.response.headers.get("Retry-After")
+                                wait = (
+                                    float(retry_after) if retry_after else 1.5**attempt
+                                )
+                                log.warning(
+                                    f"systemone: rate limited ({exc.response.status_code}), "
+                                    f"retrying in {wait:.1f}s (attempt {attempt + 1}/{max_retries})"
+                                )
+                                await asyncio.sleep(wait)
+                                continue
+                            raise
+
+                    if resp is None:
+                        raise RuntimeError("Max retries exhausted")
+
                     response_data = resp.json()
                     depth += 1
 

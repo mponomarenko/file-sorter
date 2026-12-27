@@ -25,6 +25,9 @@ from ..metrics import Metric
 from ..utils import log
 from .base import Classifier, ClassifierResponse, FolderActionResponse
 
+# Status codes worth retrying: rate limit, service unavailable, overloaded.
+RETRYABLE_STATUS = (429, 503, 529)
+
 FOLDER_CRITERIA = ("keep", "keep_except", "disaggregate")
 
 # Labels are single digits, so no pass may offer more than this many options.
@@ -107,7 +110,10 @@ class LogprobClassifier(Classifier):
                 )
 
     async def _post_single_token(self, prompt: str, use_case: str) -> dict[int, float]:
-        """One generation-less request: probability mass per offered digit."""
+        """One generation-less request: probability mass per offered digit.
+
+        Retries on 429/503/529 with exponential backoff, respecting Retry-After header.
+        """
         payload = {
             "model": self.model,
             "messages": [{"role": "user", "content": prompt}],
@@ -116,14 +122,32 @@ class LogprobClassifier(Classifier):
             "logprobs": True,
             "top_logprobs": 20,
         }
-        resp = await self.client.post(
-            f"{self.url}/v1/chat/completions",
-            json=payload,
-            headers={"X-Use-Case": use_case},
-        )
-        resp.raise_for_status()
-        choice = resp.json()["choices"][0]
-        return choice["logprobs"]["content"][0]["top_logprobs"]
+        max_retries = 3
+        for attempt in range(max_retries):
+            try:
+                resp = await self.client.post(
+                    f"{self.url}/v1/chat/completions",
+                    json=payload,
+                    headers={"X-Use-Case": use_case},
+                )
+                resp.raise_for_status()
+                choice = resp.json()["choices"][0]
+                return choice["logprobs"]["content"][0]["top_logprobs"]
+            except httpx.HTTPStatusError as exc:
+                if (
+                    exc.response.status_code in RETRYABLE_STATUS
+                    and attempt < max_retries - 1
+                ):
+                    retry_after = exc.response.headers.get("Retry-After")
+                    wait = float(retry_after) if retry_after else 1.5**attempt
+                    log.warning(
+                        f"logprob: rate limited ({exc.response.status_code}), "
+                        f"retrying in {wait:.1f}s (attempt {attempt + 1}/{max_retries})"
+                    )
+                    await asyncio.sleep(wait)
+                    continue
+                raise
+        raise RuntimeError("Max retries exhausted")
 
     @staticmethod
     def _weighted_digit(top: list[dict], max_label: int) -> float | None:
