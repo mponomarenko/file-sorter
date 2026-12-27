@@ -37,11 +37,15 @@ class AppConfig:
     SYSTEMONE_URL: List[str] = field(default_factory=list)
     SYSTEMONE_CALLER: str = "file-sorter"
     SYSTEMONE_WORKERS: int = 4
+    SYSTEMONE_RATE_LIMIT: float = 0.0  # Requests per second (0 = unlimited)
+    SYSTEMONE_BURST: int = 10  # Maximum burst size for token bucket
 
     # Logprob (chat models read as single-token label probabilities)
     LOGPROB_URL: List[str] = field(default_factory=list)
     LOGPROB_CALLER: str = "file-sorter"
     LOGPROB_WORKERS: int = 4
+    LOGPROB_RATE_LIMIT: float = 0.0  # Requests per second (0 = unlimited)
+    LOGPROB_BURST: int = 10  # Maximum burst size for token bucket
 
     # Paths
     DB_PATH: str = "/work/catalog.sqlite"
@@ -139,9 +143,13 @@ class AppConfig:
             SYSTEMONE_URL=raw_systemone_urls,
             SYSTEMONE_CALLER=os.getenv("SYSTEMONE_CALLER", "file-sorter"),
             SYSTEMONE_WORKERS=int(os.getenv("SYSTEMONE_WORKERS", "4")),
+            SYSTEMONE_RATE_LIMIT=float(os.getenv("SYSTEMONE_RATE_LIMIT", "0")),
+            SYSTEMONE_BURST=int(os.getenv("SYSTEMONE_BURST", "10")),
             LOGPROB_URL=raw_logprob_urls,
             LOGPROB_CALLER=os.getenv("LOGPROB_CALLER", "file-sorter"),
             LOGPROB_WORKERS=int(os.getenv("LOGPROB_WORKERS", "4")),
+            LOGPROB_RATE_LIMIT=float(os.getenv("LOGPROB_RATE_LIMIT", "0")),
+            LOGPROB_BURST=int(os.getenv("LOGPROB_BURST", "10")),
             DB_PATH=os.getenv("DB_PATH", "/work/catalog.sqlite"),
             MAIN_TARGET=os.getenv("MAIN_TARGET", "/target"),
             REPORT_DIR=os.getenv("REPORT_DIR", "/target/_reports"),

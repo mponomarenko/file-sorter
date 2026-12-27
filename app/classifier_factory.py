@@ -35,6 +35,10 @@ def build_classifier(
                 model=resolved_model,
                 caller_token=cfg.SYSTEMONE_CALLER,
                 max_concurrency=workers,
+                rate_limit=cfg.SYSTEMONE_RATE_LIMIT
+                if cfg.SYSTEMONE_RATE_LIMIT > 0
+                else None,
+                burst=cfg.SYSTEMONE_BURST,
             ),
         )
     elif kind == "logprob":
@@ -46,6 +50,10 @@ def build_classifier(
                 model=resolved_model,
                 caller_token=cfg.LOGPROB_CALLER,
                 max_concurrency=workers,
+                rate_limit=cfg.LOGPROB_RATE_LIMIT
+                if cfg.LOGPROB_RATE_LIMIT > 0
+                else None,
+                burst=cfg.LOGPROB_BURST,
             ),
         )
     else:

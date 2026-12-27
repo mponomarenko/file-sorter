@@ -22,6 +22,7 @@ from ..config import config
 from ..folder_action import FolderAction, FolderActionRequest
 from ..logprob_score import digit_score
 from ..metrics import Metric
+from ..rate_limiter import TokenBucket
 from ..utils import log
 from .base import Classifier, ClassifierResponse, FolderActionResponse
 
@@ -44,6 +45,8 @@ class LogprobClassifier(Classifier):
         caller_token: str,
         max_concurrency: int = 4,
         timeout: float = 120.0,
+        rate_limit: float | None = None,
+        burst: int = 10,
     ):
         if not url:
             raise ValueError("LogprobClassifier requires a non-empty url")
@@ -56,6 +59,7 @@ class LogprobClassifier(Classifier):
         self.model = model
         self.caller_token = caller_token
         self.sem = asyncio.Semaphore(max_concurrency)
+        self.rate_limiter = TokenBucket(rate, burst) if (rate := rate_limit) else None
 
         headers = {"Content-Type": "application/json", "X-Caller-Token": caller_token}
         self.client = httpx.AsyncClient(timeout=timeout, headers=headers)
@@ -282,6 +286,8 @@ class LogprobClassifier(Classifier):
                 )
 
         async with self.sem:
+            if self.rate_limiter:
+                await self.rate_limiter.acquire()
             metric = Metric()
             return await metric.timed_async(_call)
 

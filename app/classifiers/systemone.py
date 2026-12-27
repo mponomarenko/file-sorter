@@ -11,6 +11,7 @@ import httpx
 
 from ..categories import CategoryPath, UNKNOWN_CATEGORY
 from ..config import config
+from ..rate_limiter import TokenBucket
 from ..utils import log
 from ..metrics import Metric
 from ..folder_action import FolderAction, FolderActionRequest
@@ -38,6 +39,8 @@ class SystemOneClassifier(Classifier):
         caller_token: str,
         max_concurrency: int | None = None,
         timeout: float = 120.0,
+        rate_limit: float | None = None,
+        burst: int = 10,
     ):
         if not url:
             raise ValueError("SystemOneClassifier requires a non-empty url")
@@ -50,6 +53,7 @@ class SystemOneClassifier(Classifier):
         self.model = model
         self.caller_token = caller_token
         self.sem = asyncio.Semaphore(max_concurrency or config.SYSTEMONE_WORKERS)
+        self.rate_limiter = TokenBucket(rate, burst) if (rate := rate_limit) else None
 
         self.headers = {
             "Content-Type": "application/json",
