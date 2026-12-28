@@ -117,6 +117,7 @@ class LogprobClassifier(Classifier):
         """One generation-less request: probability mass per offered digit.
 
         Retries on 429/503/529 with exponential backoff, respecting Retry-After header.
+        Adjusts token bucket size via AIMD (Additive Increase, Multiplicative Decrease).
         """
         payload = {
             "model": self.model,
@@ -135,6 +136,8 @@ class LogprobClassifier(Classifier):
                     headers={"X-Use-Case": use_case},
                 )
                 resp.raise_for_status()
+                if self.rate_limiter:
+                    self.rate_limiter.on_success()
                 choice = resp.json()["choices"][0]
                 return choice["logprobs"]["content"][0]["top_logprobs"]
             except httpx.HTTPStatusError as exc:
@@ -142,6 +145,8 @@ class LogprobClassifier(Classifier):
                     exc.response.status_code in RETRYABLE_STATUS
                     and attempt < max_retries - 1
                 ):
+                    if self.rate_limiter:
+                        self.rate_limiter.on_failure()
                     retry_after = exc.response.headers.get("Retry-After")
                     wait = float(retry_after) if retry_after else 1.5**attempt
                     log.warning(

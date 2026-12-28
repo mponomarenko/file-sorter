@@ -249,6 +249,7 @@ class SystemOneClassifier(Classifier):
                     }
 
                     # Retry on 429/503/529 with exponential backoff, respecting Retry-After.
+                    # Adjusts token bucket size via AIMD (Additive Increase, Multiplicative Decrease).
                     max_retries = 3
                     resp = None
                     for attempt in range(max_retries):
@@ -259,12 +260,16 @@ class SystemOneClassifier(Classifier):
                                 headers={"X-Use-Case": "classify"},
                             )
                             resp.raise_for_status()
+                            if self.rate_limiter:
+                                self.rate_limiter.on_success()
                             break
                         except httpx.HTTPStatusError as exc:
                             if (
                                 exc.response.status_code in RETRYABLE_STATUS
                                 and attempt < max_retries - 1
                             ):
+                                if self.rate_limiter:
+                                    self.rate_limiter.on_failure()
                                 retry_after = exc.response.headers.get("Retry-After")
                                 wait = (
                                     float(retry_after) if retry_after else 1.5**attempt

@@ -15,23 +15,34 @@ class RateLimiter(ABC):
 
 
 class TokenBucket(RateLimiter):
-    """Token bucket rate limiter.
+    """Token bucket rate limiter with AIMD (Additive Increase, Multiplicative Decrease).
 
     Allows bursts up to bucket size, then sustains at rate tokens/second.
+    Adjusts burst size based on success/failure feedback (AIMD algorithm).
 
     Example:
         limiter = TokenBucket(rate=5.0, burst=10)
         # Can do 10 requests immediately (burst)
         # Then sustains 5 requests per second
         await limiter.acquire()
+
+        # On success: burst grows by 1 (additive increase)
+        limiter.on_success()
+
+        # On failure (429/503/529): burst halves (multiplicative decrease)
+        limiter.on_failure()
     """
 
-    def __init__(self, rate: float, burst: int):
+    def __init__(
+        self, rate: float, burst: int, min_burst: int = 1, max_burst: int | None = None
+    ):
         """Initialize token bucket.
 
         Args:
             rate: Sustained rate (tokens per second)
             burst: Maximum burst size (bucket capacity)
+            min_burst: Minimum burst size (floor for AIMD)
+            max_burst: Maximum burst size (ceiling for AIMD, defaults to 2x initial)
         """
         if rate <= 0:
             raise ValueError("rate must be positive")
@@ -40,9 +51,22 @@ class TokenBucket(RateLimiter):
 
         self.rate = rate
         self.burst = burst
+        self.min_burst = min_burst
+        self.max_burst = max_burst or (burst * 2)
         self.tokens = float(burst)  # Start full
         self.last_update = time.monotonic()
         self._lock = asyncio.Lock()
+
+    def on_success(self) -> None:
+        """Additive increase: grow burst by 1 on success."""
+        self.burst = min(self.max_burst, self.burst + 1)
+        # Don't instantly add tokens, just allow larger bursts
+
+    def on_failure(self) -> None:
+        """Multiplicative decrease: halve burst on failure."""
+        self.burst = max(self.min_burst, self.burst // 2)
+        # Also drop current tokens to prevent immediate retry storm
+        self.tokens = min(self.tokens, float(self.burst))
 
     async def acquire(self) -> None:
         """Acquire one token, waiting if necessary."""

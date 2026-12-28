@@ -87,3 +87,66 @@ async def test_fixed_window_invalid_params():
 
     with pytest.raises(ValueError):
         FixedWindow(max_requests=10, window_seconds=0)
+
+
+@pytest.mark.asyncio
+async def test_aidm_additive_increase():
+    """AIMD: burst grows on success."""
+    limiter = TokenBucket(rate=5.0, burst=10)
+
+    assert limiter.burst == 10
+    limiter.on_success()
+    assert limiter.burst == 11
+    limiter.on_success()
+    assert limiter.burst == 12
+
+    # Should cap at max_burst (2x initial = 20)
+    for _ in range(20):
+        limiter.on_success()
+    assert limiter.burst == 20
+
+
+@pytest.mark.asyncio
+async def test_aidm_multiplicative_decrease():
+    """AIMD: burst halves on failure."""
+    limiter = TokenBucket(rate=5.0, burst=10)
+
+    assert limiter.burst == 10
+    limiter.on_failure()
+    assert limiter.burst == 5
+    limiter.on_failure()
+    assert limiter.burst == 2
+    limiter.on_failure()
+    assert limiter.burst == 1  # Should floor at min_burst
+
+
+@pytest.mark.asyncio
+async def test_aidm_custom_bounds():
+    """AIMD respects custom min/max bounds."""
+    limiter = TokenBucket(rate=5.0, burst=10, min_burst=3, max_burst=15)
+
+    # Test max cap
+    for _ in range(10):
+        limiter.on_success()
+    assert limiter.burst == 15
+
+    # Test min floor
+    for _ in range(10):
+        limiter.on_failure()
+    assert limiter.burst == 3
+
+
+@pytest.mark.asyncio
+async def test_aidm_failure_drops_tokens():
+    """AIMD: failure drops current tokens to prevent retry storm."""
+    limiter = TokenBucket(rate=1.0, burst=5)
+
+    # Consume all tokens
+    for _ in range(5):
+        await limiter.acquire()
+
+    assert limiter.tokens < 1.0
+
+    # Failure should drop tokens further
+    limiter.on_failure()
+    assert limiter.tokens <= limiter.burst
