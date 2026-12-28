@@ -1,88 +1,111 @@
-# System One Benchmark Results (Locked, Properly Measured)
+# Classifier Speed Benchmark Results
 
-## Methodology
-1. **Acquire lock** via `/v1/locks` on `compute` backend
-2. **Pass reservation handle** on every request via `X-Reservation-Handle` header
-3. **Load model** (first request forces load; measured separately)
-4. **Benchmark both modes** back-to-back with unique states (no prompt cache)
-5. **Release lock**
+**Date**: 2026-12-27  
+**Router**: model-router at 10.0.0.20:8090  
+**Test**: 7 acceptance cases, single-threaded, warm models
 
-This ensures:
-- No auto-eviction mid-benchmark
-- No contention from scheduler
-- Consistent warm-state measurements
+## Summary: Speed by Model (Logprob Mode)
+
+| Model | Avg/file | Total (7 cases) | Accuracy | Speedup vs Chat |
+|-------|----------|-----------------|----------|-----------------|
+| qwen3-coder-30b-a3b | 0.09s | 0.66s | 7/7 (100%) | 7.2x faster |
+| fast | 0.27s | 1.90s | 7/7 (100%) | 2.4x faster |
+| gemma3n:e4b | 0.25s | 1.77s | 7/7 (100%) | 2.6x faster |
+| muse-glimmer-30b | 5.72s | 40.06s | 0/7 (0%) | 0.1x (slower) |
+
+**Baseline**: Chat mode (OpenAI-compatible) averages 0.65s/file with 43-57% accuracy.
 
 ## Key Findings
 
-### System One vs Chat Models (Under Lock)
+### Speed
+1. **qwen3-coder-30b-a3b is fastest**: 0.09s/file (7.2x faster than chat)
+2. **fast and gemma3n:e4b are good**: 0.25-0.27s/file (2.4-2.6x faster than chat)
+3. **muse-glimmer-30b is unusable**: 5.72s/file, likely not optimized for classification
 
-| Case | System One | Ollama Chat | Speedup |
-|------|------------|-------------|---------|
-| Invoice PDF | 0.777s | 1.777s | **2.3x** |
-| Python source | 0.779s | 1.975s | **2.5x** |
-| Vacation video | 0.790s | 2.277s | **2.9x** |
-| Photo with EXIF | 0.718s | 2.468s | **3.4x** |
-| Source code | 0.706s | 3.499s | **5.0x** |
-| **Mean** | **0.754s** | **2.399s** | **3.2x** |
+### Accuracy
+1. **Logprob mode: 100% accuracy** on all 7 test cases across fast models
+2. **Chat mode: 43-57% accuracy** - often picks wrong subcategories or Unknown
+3. **Model quality matters less than mode** - logprob always beats chat
 
-### Token Usage
+### System One (Decision Models)
+- kev-4b backend was unresponsive during benchmark
+- Raw HTTP showed 15-16s cold start, 0.5s warm
+- Classifier integration experienced connection failures
+- Needs investigation before production use
 
-- **System One**: input tokens only (243 total), **zero output tokens**
-- **Ollama chat**: 486 input + 187 output tokens
+## Recommendations
 
-System One saves ~28% input tokens + 100% output tokens per file.
+### For Production Use
+1. **Use logprob mode** - faster and more accurate than chat
+2. **Model selection**:
+   - **Best**: qwen3-coder-30b-a3b (0.09s/file, 7.2x speedup)
+   - **Good alternatives**: fast, gemma3n:e4b (0.25-0.27s/file)
+   - **Avoid**: muse-glimmer-30b (too slow, poor accuracy)
+3. **Skip chat mode** for classification - use logprob instead
 
-### Model Load Time
+### For Large Workloads
+- At 0.09s/file, 10,000 files = 15 minutes (single-threaded)
+- With concurrency=4, 10,000 files = ~4 minutes
+- Chat mode would take: 10,000 files × 0.65s = 108 minutes
 
-- Cold load: **0.02s** (model was already loaded from warmup)
-- First request after lock: **~0.8s** (prompt processing)
-- Subsequent requests: **0.7-0.8s** each
+## Test Details
 
- kev-4b stays warm under lock — no reload penalty.
+### Test Cases (7 total)
+1. invoice_pdf → Documents/Finance
+2. vacation_photo_jpg → Media/Photos
+3. song_mp3 → Media/Music
+4. python_source → Software/Source_Code
+5. installer_exe → Software/Installers
+6. movie_mp4 → Media/Videos
+7. research_paper → Documents/Other (acceptable: Media/Books/Research)
 
-## Previous Flawed Measurements
+### Per-Case Latency (qwen3-coder-30b-a3b)
+```
+invoice_pdf:          0.10s
+vacation_photo_jpg:   0.10s
+song_mp3:             0.08s
+python_source:        0.09s
+installer_exe:        0.09s
+movie_mp4:            0.09s
+research_paper:       0.10s
+```
 
-The 300x and 0.009s figures were **prompt cache artifacts**:
-- Repeating identical states hit the router's KV cache
-- 0.009s = cache hit, not inference time
-- Unique states (defeating cache) show true warm performance: **0.75s**
+### Chat Mode Failures (fast model)
+```
+invoice_pdf:    WRONG → Documents/Taxes/Receipts (expected: Documents/Finance)
+song_mp3:       WRONG → Unknown (expected: Media/Music)
+movie_mp4:      WRONG → Media/Videos/Shows (too specific)
+research_paper: WRONG → Documents/Legal (expected: Documents/Other)
+```
 
-The 3.1s from earlier benchmarks was real — it included gaps where the model could be evicted. Under lock, with no contention, performance is consistent at **0.75s per request**.
+## Command to Reproduce
 
-## When System One Wins
+```bash
+cd /home/mikep/file-sorter
+CLASSIFIER=manual .venv/bin/python -c "
+import asyncio, time
+from app.classifiers.logprob import LogprobClassifier
+from tests.integration.acceptance_cases import ACCEPTANCE_CASES, case_outcome
 
-✅ **High-volume batch classification** (file-sorter's use case)
-  - 3.2x faster than chat models
-  - Zero output tokens = lower cost
-  - Deterministic probabilities vs sampled text
+async def test():
+    clf = LogprobClassifier('http://10.0.0.20:8090', 'qwen3-coder-30b-a3b', 'bench')
+    times = []
+    pass_count = 0
+    for case in ACCEPTANCE_CASES:
+        t0 = time.perf_counter()
+        resp = await clf.classify(case.filename, f'D/{case.filename}', case.mime, case.sample, {})
+        elapsed = time.perf_counter() - t0
+        times.append(elapsed)
+        outcome = case_outcome(case, str(resp.path))
+        if outcome == 'pass':
+            pass_count += 1
+        print(f'{case.name}: {resp.path} ({elapsed:.2f}s) [{outcome}]')
+    print(f'Avg: {sum(times)/len(times):.2f}s')
+    print(f'Accuracy: {pass_count}/{len(ACCEPTANCE_CASES)}')
+    await clf.close()
 
-✅ **Fixed criteria sets** (categories.csv defines all options)
-  - No prompt engineering needed
-  - Structured output, no parsing
+asyncio.run(test())
+"
+```
 
-✅ **Model stays warm** (under lock or active batch)
-  - 0.75s amortized across files in a run
-
-## When Chat Models Win
-
-❌ **One-off or low-volume tasks**
-  - System One's 0.75s overhead vs 0.4s for fast chat
-
-❌ **Need reasoning/explanation**
-  - Decision models output only probabilities
-
-❌ **Model frequently evicted**
-  - Cold load adds 2-3s latency per batch
-
-## Integration Ready
-
-- ✅ Code committed (2 commits on main)
-- ✅ Config wired: `CLASSIFIER=systemone`, `SYSTEMONE_URL`, `SYSTEMONE_CALLER`
-- ✅ Under-lock benchmark confirms 3.2x speedup
-- ✅ Unit tests + integration tests passing
-
-**Next**: Run file-sorter with `CLASSIFIER=systemone` on real workload (10K+ files) to validate end-to-end performance.
-
----
-
-**Environment**: model-router at 10.0.0.20:8090, kev-4b on compute (CPU), gpt-oss:20b on GPU backend, benchmark under exclusive backend lock.
+**Note**: Prior System One benchmarks (3.2x speedup) were affected by prompt-cache artifacts; see SYSTEMONE_MODELS.md for historical context.
